@@ -4,8 +4,10 @@
 
 ## 読む順番
 
+開発の順番は [Series-Plan.md](docs/Series-Plan.md)。TheopuzzleとTheorendererが動くまで、このリポジトリの設計は増やさない。
+
 1. [Theoreate-Requirements.md](docs/Theoreate-Requirements.md)　D01〜D30(確定)
-2. [Theocore.md](docs/Theocore.md)、[Theocore-Review.md](docs/Theocore-Review.md)　D55〜D70(確定)。Theocoreと各ツールの分担
+2. [Theocore.md](docs/Theocore.md)、[Theocore-Review.md](docs/Theocore-Review.md)　D55〜D69(確定)。D70は置き換え済み。Theocoreと各ツールの分担
 3. [Theocore-Readiness.md](docs/Theocore-Readiness.md)、[Theocore-UX.md](docs/Theocore-UX.md)　D71〜D82(確定)
 4. [Theoreate-Architecture.md](docs/Theoreate-Architecture.md)　D31〜D45(提案)、D46(保留)
 5. [Theoreate-Core.md](docs/Theoreate-Core.md)　D47〜D54(仮採用)
