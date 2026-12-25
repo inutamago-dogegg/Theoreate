@@ -25,3 +25,4 @@
 - Theopuzzleの画面はTauri + Reactで作る(Theopuzzle D83)。
 - Theotaleの画面の技術は、縦書きと日本語入力を試作で確かめてから選ぶ(Theotale D47)。
 - 自動試験は、最初のコードと同じプルリクエストで入れる。
+- 配布版はGitHubで自動で作る。Windowsを先に、MacとLinuxも対象にする(2026-12-25、どぐえぐさんの希望)。すべて正式版の前とみなし、0.1.0から始める。番号の付け方は `.claude/skills/theo-workflow/SKILL.md` の「版の番号と配布」。
