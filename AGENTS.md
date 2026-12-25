@@ -1,5 +1,25 @@
-# Theoreate のドキュメント管理
+# Theoreate / Theocore
 
-- 要件定義書、設計書、調査資料、操作モックなどの成果物は、このプロジェクトのフォルダに保存する。通常の作成・更新に都度の確認は不要。
-- 決定事項は該当する文書に反映し、決定番号を維持する。未確定の提案とは区別する。
-- 保存後は対象ファイルと変更内容を確認し、ユーザーに保存先を伝える。
+一つの指示で複数のセオツールをまとめて動かすハブがTheoreate。全ツールが使う共通の仕様とライブラリがTheocore。どちらもこのリポジトリで扱う。まだ設計とモックだけで、製品のコードはない。
+
+## 読む順番
+
+1. [Theoreate-Requirements.md](docs/Theoreate-Requirements.md)　D01〜D30(確定)
+2. [Theocore.md](docs/Theocore.md)、[Theocore-Review.md](docs/Theocore-Review.md)　D55〜D70(確定)。Theocoreと各ツールの分担
+3. [Theocore-Readiness.md](docs/Theocore-Readiness.md)、[Theocore-UX.md](docs/Theocore-UX.md)　D71〜D82(確定)
+4. [Theoreate-Architecture.md](docs/Theoreate-Architecture.md)　D31〜D45(提案)、D46(保留)
+5. [Theoreate-Core.md](docs/Theoreate-Core.md)　D47〜D54(仮採用)
+
+## 進め方
+
+- 機能を考える、決める、作る、確かめる作業の前に [theo-workflow](.claude/skills/theo-workflow/SKILL.md) を読む。
+- 使い勝手に関わる判断は、どぐえぐさんが決める。未決のものは文書に「提案」として書きため、まとめて聞く。
+- 決定は該当する文書に反映し、D番号を維持する。確定と提案を区別する。
+- 要件、設計、調査の文書は `docs/`、操作モックは `mocks/` に置く。
+- 文書と画面の文言は日本語で書く。製品はWindows専用。
+
+## 守ること
+
+- 特定のツール名による分岐をTheocoreとTheoreate Coreに入れない。
+- 各ツールは、ハブがなくても単独で動く。
+- 専門データの読み書きは所有するツールに任せる。
