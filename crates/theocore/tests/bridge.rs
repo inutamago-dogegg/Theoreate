@@ -37,14 +37,14 @@ impl Work {
         Self { path, grid }
     }
     fn cmd(&self, op: &str) -> Command {
+        // cargoの版で試験の置き場所の深さが違うので、上へたどって探す。
+        let name = format!("examples/bridge_mock{}", std::env::consts::EXE_SUFFIX);
         let exe = std::env::current_exe()
             .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("examples")
-            .join(format!("bridge_mock{}", std::env::consts::EXE_SUFFIX));
+            .ancestors()
+            .map(|dir| dir.join(&name))
+            .find(|path| path.is_file())
+            .unwrap();
         let mut c = Command::new(exe);
         if self.grid {
             c.arg("--grid");
