@@ -5,8 +5,9 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use theocore::bridge::Owner;
 struct Work {
     path: PathBuf,
     grid: bool,
@@ -187,6 +188,159 @@ fn exchange(w: &Work, lines: Vec<Value>) -> Vec<Value> {
     assert!(child.wait().unwrap().success());
     assert!(out.lines().next().is_none());
     responses
+}
+
+fn rpc_call(name: &str, args: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":name,"arguments":args,"_meta":{
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities":{}
+        }
+    }})
+}
+
+#[test]
+fn pending_change() {
+    for mcp in [false, true] {
+        let w = Work::new(false);
+        let _server = w.server(&["--short", "--slow"]);
+        let change = w.change();
+        let error = if mcp {
+            let response = exchange(&w, vec![rpc_call("edit", change.clone())]);
+            let result = &response[0]["result"];
+            assert_eq!(result["isError"], true);
+            result["structuredContent"]["error"].clone()
+        } else {
+            w.call("edit", &change, 13)["error"].clone()
+        };
+        assert_eq!(error, json!({"kind":"pending","request":"一"}));
+        let start = Instant::now();
+        let result = loop {
+            let status = w.status();
+            if status["status"] == "applied" {
+                break status["result"].clone();
+            }
+            assert_eq!(status["status"], "running");
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(result["base"], "1");
+        assert_eq!(w.call("edit", &change, 0), result);
+    }
+}
+
+#[test]
+fn expired_queue_never_runs() {
+    let w = Work::new(false);
+    let _server = w.server(&["--paused"]);
+    assert_eq!(w.call("edit", &w.change(), 12)["error"]["kind"], "timeout");
+    assert_eq!(w.status()["status"], "unknown");
+    assert_eq!(w.call("read_word", &json!({}), 0)["base"], "0");
+}
+
+#[test]
+fn read_deadline() {
+    let w = Work::new(false);
+    let _server = w.server(&["--short"]);
+    assert_eq!(
+        w.call("read_word", &json!({}), 12)["error"]["kind"],
+        "timeout"
+    );
+    let response = exchange(&w, vec![rpc_call("read_word", json!({}))]);
+    assert_eq!(
+        response[0]["result"]["structuredContent"]["error"]["kind"],
+        "timeout"
+    );
+}
+
+#[test]
+fn extended_read() {
+    let w = Work::new(false);
+    let server = w.server(&["--long-read"]);
+    let start = Instant::now();
+    assert_eq!(w.call("read_word", &json!({}), 0)["pid"], server.0.id());
+    assert!(start.elapsed() > Duration::from_secs(5));
+}
+
+#[test]
+fn stop_idle_listener() {
+    let w = Work::new(false);
+    let owner = Owner::acquire(&w.path, Duration::ZERO).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let start = Instant::now();
+    drop(owner);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    drop(Owner::acquire(&w.path, Duration::ZERO).unwrap());
+}
+
+#[cfg(unix)]
+fn cpu() -> Duration {
+    unsafe extern "C" {
+        fn clock() -> std::os::raw::c_long;
+    }
+    let ticks = unsafe { clock() };
+    assert!(ticks >= 0);
+    Duration::from_micros(ticks as u64)
+}
+
+#[cfg(windows)]
+fn cpu() -> Duration {
+    use windows::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+        .unwrap();
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+}
+
+#[test]
+#[ignore = "ほかの試験を止めて10秒間測る"]
+fn idle_cpu_and_latency() {
+    let w = Work::new(false);
+    let owner = Owner::acquire(&w.path, Duration::ZERO).unwrap();
+    let before = cpu();
+    std::thread::sleep(Duration::from_secs(10));
+    println!("待機10秒のプロセスCPU時間 {:?}", cpu() - before);
+    drop(owner);
+    let server = w.server(&[]);
+    let mut client = Server(
+        w.cmd("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = client.0.stdin.take().unwrap();
+    let mut output = BufReader::new(client.0.stdout.take().unwrap());
+    let request = rpc_call("read_word", json!({})).to_string();
+    let mut times = Vec::new();
+    for i in 0..102 {
+        let mut line = String::new();
+        let start = Instant::now();
+        writeln!(input, "{request}").unwrap();
+        output.read_line(&mut line).unwrap();
+        if i != 0 {
+            times.push(start.elapsed());
+        }
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            response["result"]["structuredContent"]["pid"],
+            server.0.id()
+        );
+    }
+    times.sort_unstable();
+    println!("MCP 読み取り101回の中央値 {:?}", times[50]);
 }
 #[test]
 fn protocols() {

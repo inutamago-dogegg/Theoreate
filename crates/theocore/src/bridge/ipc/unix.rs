@@ -1,6 +1,7 @@
 use super::*;
 use std::{
     fs::{self, File},
+    io::{Read, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -10,8 +11,78 @@ use std::{
     },
 };
 pub(super) type Stream = UnixStream;
-pub(super) fn read(s: &mut Stream, data: &mut [u8]) -> io::Result<usize> {
-    s.read(data)
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    returned: i16,
+}
+#[cfg(any(target_os = "linux", target_os = "android"))]
+type Count = usize;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+type Count = u32;
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, count: Count, timeout: i32) -> i32;
+}
+fn wait(fd: i32, events: i16, stop: i32, end: Option<Instant>) -> Result<()> {
+    let mut fds = [
+        PollFd {
+            fd,
+            events,
+            returned: 0,
+        },
+        PollFd {
+            fd: stop,
+            events: 1,
+            returned: 0,
+        },
+    ];
+    loop {
+        let ms = if let Some(end) = end {
+            let left = end
+                .checked_duration_since(Instant::now())
+                .ok_or(Error::Timeout)?;
+            left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+        } else {
+            -1
+        };
+        match unsafe { poll(fds.as_mut_ptr(), 2, ms) } {
+            -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
+            -1 => return Err(Error::Disconnected),
+            0 => continue,
+            _ if fds[1].returned != 0 => return Err(Error::Disconnected),
+            _ => return Ok(()),
+        }
+    }
+}
+pub(super) fn transfer(
+    s: &mut Stream,
+    data: &mut [u8],
+    end: Instant,
+    write: bool,
+) -> Result<usize> {
+    loop {
+        let result = if write { s.write(data) } else { s.read(data) };
+        match result {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                wait(s.as_raw_fd(), if write { 4 } else { 1 }, -1, Some(end))?
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && Instant::now() < end => continue,
+            Err(_) => return Err(Error::Disconnected),
+        }
+    }
+}
+pub(super) struct Stop(UnixStream, UnixStream);
+impl Stop {
+    pub(super) fn new() -> Result<Self> {
+        UnixStream::pair()
+            .map(|(a, b)| Self(a, b))
+            .map_err(|_| Error::Busy)
+    }
+    pub(super) fn signal(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Write);
+    }
 }
 unsafe extern "C" {
     fn geteuid() -> u32;
@@ -105,8 +176,26 @@ impl Listener {
             _lock: lock,
         })
     }
-    pub(super) fn accept(&mut self) -> Option<Stream> {
-        verify(self.socket.accept().ok()?.0).ok()
+    pub(super) fn accept(&mut self, stop: &Stop) -> Option<Stream> {
+        loop {
+            wait(self.socket.as_raw_fd(), 1, stop.1.as_raw_fd(), None).ok()?;
+            match self.socket.accept() {
+                Ok((s, _)) => {
+                    if let Ok(s) = verify(s) {
+                        return Some(s);
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return None,
+            }
+        }
     }
 }
 impl Drop for Listener {

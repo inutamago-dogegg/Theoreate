@@ -26,6 +26,8 @@ pub struct Operation {
     pub kind: Kind,
     pub undoable: bool,
     pub destructive: bool,
+    /// 所有者が処理を始めてから待つ時間。未指定なら5秒。
+    pub timeout: Option<std::time::Duration>,
 }
 /// 後ろほど慎重。別案は履歴を使えるツールだけが許可する。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -83,6 +85,10 @@ pub enum Error {
     },
     Disconnected,
     Timeout,
+    /// 変更を開始したが結果は未着。番号で照会できる。
+    Pending {
+        request: String,
+    },
     Failed {
         index: usize,
         reason: Box<Error>,
@@ -107,6 +113,7 @@ impl Error {
             Self::Tool { message, .. } => (10, message),
             Self::Disconnected => (11, "接続が切れました"),
             Self::Timeout => (12, "応答がありません"),
+            Self::Pending { .. } => (13, "変更の結果を操作番号で確認してください"),
             Self::Failed { reason, .. } => reason.info(),
         }
     }
