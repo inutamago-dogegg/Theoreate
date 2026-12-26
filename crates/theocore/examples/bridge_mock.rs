@@ -15,7 +15,7 @@ struct State {
     data: Value,
     journal: Journal,
 }
-struct Mock<const GRID: bool> {
+struct Mock<const GRID: bool, const LIVE: bool = false> {
     dir: PathBuf,
     state: State,
 }
@@ -28,7 +28,8 @@ fn failed(_: impl std::fmt::Display) -> Error {
 fn flag(name: &str) -> bool {
     std::env::args().any(|s| s == name)
 }
-impl<const GRID: bool> Tool for Mock<GRID> {
+impl<const GRID: bool, const LIVE: bool> Tool for Mock<GRID, LIVE> {
+    const APP_ONLY: bool = LIVE;
     type Draft = Value;
     fn operations() -> Vec<Operation> {
         vec![
@@ -177,6 +178,7 @@ fn run<T: Tool>() -> Result<()> {
             !matches!(
                 a.as_str(),
                 "--grid"
+                    | "--app-only"
                     | "--diff"
                     | "--deny"
                     | "--before"
@@ -214,7 +216,9 @@ fn run<T: Tool>() -> Result<()> {
     })
 }
 fn main() -> Result<()> {
-    if flag("--grid") {
+    if flag("--app-only") {
+        run::<Mock<false, true>>()
+    } else if flag("--grid") {
         run::<Mock<true>>()
     } else {
         run::<Mock<false>>()

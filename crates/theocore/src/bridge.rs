@@ -76,6 +76,8 @@ pub enum Error {
     },
     Reused,
     Missing,
+    /// 対象作品をアプリで開く必要がある。
+    AppRequired,
     Busy,
     Denied,
     Unsupported,
@@ -114,6 +116,7 @@ impl Error {
             Self::Disconnected => (11, "接続が切れました"),
             Self::Timeout => (12, "応答がありません"),
             Self::Pending { .. } => (13, "変更の結果を操作番号で確認してください"),
+            Self::AppRequired => (14, "アプリで作品を開いてください"),
             Self::Failed { reason, .. } => reason.info(),
         }
     }
@@ -168,6 +171,9 @@ impl Journal {
 /// 別々に書くと異常終了時に片方だけ残る。結果不明なら再読込まで次の変更を拒むこと。
 /// 外部出力は仮置きし、既存ファイルの置換は独立した戻せない操作にする。
 pub trait Tool: Sized {
+    /// 対象作品を開いているアプリにだけ実行を任せる場合は true。
+    const APP_ONLY: bool = false;
+
     /// 副作用なしで一覧を返す。
     fn operations() -> Vec<Operation>;
     /// 所有権の取得後に作品と記録を復元する。

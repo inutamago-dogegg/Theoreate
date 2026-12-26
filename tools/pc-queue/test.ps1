@@ -41,7 +41,7 @@ $queue = Join-Path $root 'queue.ps1'
 $log = Join-Path $root 'log'
 $utf8 = New-Object Text.UTF8Encoding $false
 # 始まりを記録し、合図のファイルができるまで待つ。混んでいても進むよう、軽い cmd で書く。
-[IO.File]::WriteAllText((Join-Path $root 'child.cmd'), "@echo off`r`necho %1 %CARGO_BUILD_JOBS%.>>`"%~dp0log`"`r`n:wait`r`nif exist `"%~dp0go-%1`" exit /b %2`r`nping -n 2 127.0.0.1 >nul`r`ngoto wait`r`n")
+[IO.File]::WriteAllText((Join-Path $root 'child.cmd'), "@echo off`r`necho %~1 %CARGO_BUILD_JOBS%.>>`"%~dp0log`"`r`n:wait`r`nif exist `"%~dp0go-%~1`" exit /b %2`r`nping -n 2 127.0.0.1 >nul`r`ngoto wait`r`n")
 # 子孫を一つ作って待つ。
 $mark = 1000000 + $PID
 [IO.File]::WriteAllText((Join-Path $root 'tree.cmd'), "@echo off`r`nstart `"`" /b ping -n $mark 127.0.0.1 >nul`r`nping -n 300 127.0.0.1 >nul`r`n")
@@ -56,7 +56,13 @@ function Wait-For([scriptblock]$ok, $seconds = 240) {
     while (-not (& $ok)) { if ($c.Elapsed.TotalSeconds -gt $seconds) { return $false }; Start-Sleep -Milliseconds 200 }
     $true
 }
-function Lines { if (Test-Path $log) { @([IO.File]::ReadAllLines($log)) } else { @() } }
+# 子が書いている間も読める形で開く。
+function Lines {
+    if (-not (Test-Path $log)) { return @() }
+    $f = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite, Delete')
+    $r = New-Object IO.StreamReader $f, $utf8
+    try { @($r.ReadToEnd() -split "`r`n" | Where-Object { $_ }) } finally { $r.Dispose() }
+}
 function Names { @(Lines | ForEach-Object { ($_ -split ' ')[0] }) }
 function Tickets { @(Get-ChildItem (Join-Path $root 'state') -Filter *.json -ErrorAction SilentlyContinue).Count }
 function Launch($options, $command) {
@@ -90,7 +96,14 @@ try {
     Check '引数が変わらない' (($j[0] -join '|') -eq '101|日本 語|-p|--nocapture|--|--x|a"b|c d\|-Status') $r.out
     Check '呼んだフォルダで動く' ($j[1] -eq $work) $j[1]
     Check '出力に何も混ぜない' ($r.out.StartsWith('[') -and $r.err -eq 'E') $r.err
-    Check '-j 5 を断る' ((Run '-Tool Theotale' 'cargo test -j 5').code -eq 242)
+    Check '-j 0 を断る' ((Run '-Tool Theotale' 'cargo test -j 0').code -eq 242)
+    # cargo の代わりに引数を書くだけの物を置き、渡った -j を見る。
+    [IO.File]::WriteAllText("$root\cargo.cmd", "@echo off`r`necho %*`r`n")
+    foreach ($x in @('-j 4', '-j 3'), @('-j8', '-j3'), @('--jobs=4', '--jobs=3'), @('--jobs 2', '--jobs 2'), @('-- -j 4', '-- -j 4')) {
+        $r = Run '-Tool Theotale' "`"$root\cargo.cmd`" test $($x[0])"
+        $got = $r.out.Trim() -replace '"'
+        Check "cargo test $($x[0]) は $($x[1]) で動く" ($r.code -eq 0 -and $got -eq "test $($x[1])" -and [bool]$r.err -eq ($x[0] -ne $x[1])) "$got $($r.err)"
+    }
     Check 'ないコマンドを断る' ((Run '-Tool Theotale' 'no-such-command').code -eq 242)
 
     $r = Run '-Tool Theotale' "`"$root\code.ps1`" `"日 本`""
@@ -101,7 +114,7 @@ try {
     $all.r1 = Child Theorenone r1; [void](Wait-For { (Names) -contains 'r1' })
     $all.p1 = Child Theopuzzle p1; [void](Wait-For { (Names) -contains 'p1' })
     Check '二本が同時に動く' ((Names) -contains 'r1' -and (Names) -contains 'p1') ((Names) -join ' ')
-    Check '低い優先度と -j 4' ((Priority r1) -eq 6 -and (Priority p1) -eq 6 -and ((Lines) -join ',') -eq 'r1 4.,p1 4.') "$(Priority r1) $(Priority p1) $((Lines) -join ',')"
+    Check '普通の優先度と -j 3' ((Priority r1) -eq 8 -and (Priority p1) -eq 8 -and ((Lines) -join ',') -eq 'r1 3.,p1 3.') "$(Priority r1) $(Priority p1) $((Lines) -join ',')"
     foreach ($x in @('Theotale', 't'), @('Theorenderer', 'd'), @('Theocore', 'c'), @('Theopuzzle', 'p2'), @('Theorenone', 'r2')) { $all[$x[1]] = Child $x[0] $x[1] }
     $all.w1 = Child Theotale w1 window; [void](Wait-For { (Names) -contains 'w1' })
     $all.w2 = Child Theopuzzle w2 window

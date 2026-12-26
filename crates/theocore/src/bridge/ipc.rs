@@ -248,7 +248,7 @@ impl Drop for Owner {
         }
     }
 }
-/// 所有者へ転送し、不在時だけ一時的に作品を開く。送信後は自動再送しない。
+/// 所有者へ転送し、不在時は APP_ONLY が偽のときだけ作品を開く。送信後は再送しない。
 pub fn route<T: Tool>(work: &Path, r: &Request) -> Result<Value> {
     let path = canonical(work)?;
     let name = key(&path)?;
@@ -265,6 +265,13 @@ pub fn route<T: Tool>(work: &Path, r: &Request) -> Result<Value> {
                 send(&mut stream, r)?;
                 // 結果の通信が途切れた場合、変更が未開始とは断定できない。
                 let result = receive(&mut stream, wait).map_err(|e| match (r, e) {
+                    (Request::Change { request, .. }, Error::Disconnected | Error::Timeout)
+                        if T::APP_ONLY =>
+                    {
+                        Error::Pending {
+                            request: request.clone(),
+                        }
+                    }
                     (Request::Change { .. }, Error::Timeout) => Error::Disconnected,
                     (_, e) => e,
                 })?;
@@ -272,7 +279,11 @@ pub fn route<T: Tool>(work: &Path, r: &Request) -> Result<Value> {
                 let _ = transfer(&mut stream, &mut [1], Instant::now() + WAIT, true);
                 return result;
             }
-            Err(Error::Busy) => {}
+            Err(Error::AppRequired | Error::Busy) if !T::APP_ONLY => {}
+            Err(Error::Busy) if start.elapsed() < WAIT => {
+                thread::sleep(POLL);
+                continue;
+            }
             Err(e) => return Err(e),
         }
         match Owner::acquire(&path, Duration::ZERO) {

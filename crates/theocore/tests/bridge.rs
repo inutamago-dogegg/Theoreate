@@ -51,6 +51,9 @@ impl Work {
             c.arg("--grid");
         }
         c.arg(op);
+        if op == "operations" {
+            return c;
+        }
         if op != "serve" {
             c.arg("--work");
         }
@@ -161,9 +164,11 @@ fn concurrent() {
     }
 }
 fn exchange(w: &Work, lines: Vec<Value>) -> Vec<Value> {
-    let mut child = w
-        .cmd("mcp")
-        .arg("--slow")
+    exchange_with(w.cmd("mcp").arg("--slow"), lines)
+}
+
+fn exchange_with(cmd: &mut Command, lines: Vec<Value>) -> Vec<Value> {
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -385,4 +390,67 @@ fn protocols() {
         assert_eq!(new[3]["error"]["code"], -32022);
         assert_eq!(new[4]["error"]["code"], -32602);
     }
+}
+
+#[test]
+fn app_only() {
+    let w = Work::new(false);
+    let call = |op: &str, input: Value, code: i32| {
+        let output = w
+            .cmd(op)
+            .args(["--app-only", "--json", &input.to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let unavailable = || {
+        for (op, input) in [("read_word", json!({})), ("edit", w.change())] {
+            assert_eq!(call(op, input, 14)["error"]["kind"], "app_required");
+        }
+    };
+    unavailable();
+    let other = Work::new(false);
+    let _other_app = other.server(&["--app-only"]);
+    unavailable();
+    assert!(fs::read_dir(&w.path).unwrap().next().is_none());
+
+    let mut app = w.server(&["--app-only", "--after"]);
+    assert_eq!(call("read_word", json!({}), 0)["pid"], app.0.id());
+    assert_eq!(
+        call("edit", w.change(), 13)["error"],
+        json!({"kind":"pending","request":"一"})
+    );
+    assert_eq!(app.0.wait().unwrap().code(), Some(82));
+    unavailable();
+
+    let _reopened = w.server(&["--app-only"]);
+    assert_eq!(call("edit", w.change(), 0)["base"], "1");
+    assert_eq!(call("read_word", json!({}), 0)["data"]["text"], "雪");
+}
+
+#[test]
+fn app_only_descriptions() {
+    let w = Work::new(false);
+    let output = w.cmd("operations").arg("--app-only").output().unwrap();
+    assert!(output.status.success());
+    let ops: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(ops[0]["description"], "文章を追記する");
+    let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{}
+    }}});
+    let replies = exchange_with(w.cmd("mcp").arg("--app-only"), vec![list]);
+    assert_eq!(
+        replies[0]["result"]["tools"][0]["description"],
+        ops[0]["description"]
+    );
+}
+
+#[test]
+fn standalone_after_app_exit() {
+    let w = Work::new(false);
+    drop(w.server(&[]));
+    assert_eq!(w.call("edit", &w.change(), 0)["base"], "1");
+    assert_eq!(w.call("read_word", &json!({}), 0)["data"]["text"], "雪");
 }
