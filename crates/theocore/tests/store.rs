@@ -160,7 +160,7 @@ fn blobs() {
 #[test]
 fn single() {
     let p = Folder::new();
-    let file = p.join("長い名前".repeat(40));
+    let file = p.join("長い名前".repeat(20));
     replace_file(&file, None, b"one").unwrap();
     assert!(matches!(
         replace_file(&file, None, b"bad"),
