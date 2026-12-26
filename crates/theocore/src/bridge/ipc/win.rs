@@ -1,0 +1,150 @@
+use super::*;
+use std::{
+    fs::{File, OpenOptions},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Security::{Authorization::*, *},
+        Storage::FileSystem::*,
+        System::{Pipes::*, Threading::*},
+    },
+    core::{HSTRING, PWSTR},
+};
+pub(super) type Stream = File;
+pub(super) fn read(file: &mut File, data: &mut [u8]) -> io::Result<usize> {
+    let mut available = 0;
+    unsafe {
+        PeekNamedPipe(
+            HANDLE(file.as_raw_handle()),
+            None,
+            0,
+            None,
+            Some(&mut available),
+            None,
+        )
+    }
+    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+    if available == 0 {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    file.read(data)
+}
+fn sid(process: HANDLE) -> windows::core::Result<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
+        let _guard = OwnedHandle::from_raw_handle(token.0);
+        let mut n = 0;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut n);
+        let mut buffer = vec![0usize; (n as usize).div_ceil(size_of::<usize>())];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            n,
+            &mut n,
+        )?;
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text)?;
+        let result = text.to_string();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        Ok(result?)
+    }
+}
+pub(super) fn user() -> Result<String> {
+    sid(unsafe { GetCurrentProcess() }).map_err(|_| Error::Denied)
+}
+fn path(name: &str) -> String {
+    format!(r"\\.\pipe\theocore-{name}")
+}
+pub(super) fn connect(name: &str) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .security_qos_flags(0x100000)
+        .open(path(name))
+        .map_err(|e| match e.raw_os_error() {
+            Some(2 | 231) => Error::Busy,
+            _ => Error::Denied,
+        })?;
+    unsafe {
+        let h = HANDLE(file.as_raw_handle());
+        let mut pid = 0;
+        GetNamedPipeServerProcessId(h, &mut pid).map_err(|_| Error::Denied)?;
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .map_err(|_| Error::Denied)?;
+        let _guard = OwnedHandle::from_raw_handle(process.0);
+        if sid(process).map_err(|_| Error::Denied)? != user()? {
+            return Err(Error::Denied);
+        }
+        SetNamedPipeHandleState(h, Some(&PIPE_NOWAIT), None, None)
+            .map_err(|_| Error::Disconnected)?;
+    }
+    Ok(file)
+}
+fn create(name: &str, first: bool) -> Result<File> {
+    let acl = HSTRING::from(format!("D:P(A;;GA;;;{})", user()?));
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&acl, SDDL_REVISION_1, &mut sd, None)
+            .map_err(|_| Error::Denied)?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let mut flags = PIPE_ACCESS_DUPLEX;
+        if first {
+            flags |= FILE_FLAG_FIRST_PIPE_INSTANCE
+        }
+        let h = CreateNamedPipeW(
+            &HSTRING::from(path(name)),
+            flags,
+            PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            64,
+            65536,
+            65536,
+            0,
+            Some(&attrs),
+        );
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        if h.is_invalid() {
+            return Err(Error::Busy);
+        }
+        Ok(File::from_raw_handle(h.0))
+    }
+}
+pub(super) struct Listener {
+    file: File,
+    name: String,
+}
+impl Listener {
+    pub(super) fn bind(name: &str) -> Result<Self> {
+        Ok(Self {
+            file: create(name, true)?,
+            name: name.into(),
+        })
+    }
+    pub(super) fn accept(&mut self) -> Option<File> {
+        unsafe {
+            let h = HANDLE(self.file.as_raw_handle());
+            match ConnectNamedPipe(h, None) {
+                Ok(()) => return None,
+                Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
+                Err(e) if e.code() == ERROR_NO_DATA.to_hresult() => {
+                    let _ = DisconnectNamedPipe(h);
+                    return None;
+                }
+                Err(_) => return None,
+            }
+        }
+        let next = create(&self.name, false).ok()?;
+        Some(std::mem::replace(&mut self.file, next))
+    }
+}
