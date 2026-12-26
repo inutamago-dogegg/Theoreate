@@ -133,8 +133,8 @@ fn verify(s: Stream) -> Result<Stream> {
 }
 pub(super) fn connect(name: &str) -> Result<Stream> {
     let path = location(name)?;
-    if !path.exists() {
-        return Err(Error::Busy);
+    if !path.try_exists().map_err(|_| Error::Busy)? {
+        return Err(Error::AppRequired);
     }
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
@@ -145,7 +145,10 @@ pub(super) fn connect(name: &str) -> Result<Stream> {
     verify(
         rx.recv_timeout(WAIT)
             .map_err(|_| Error::Timeout)?
-            .map_err(|_| Error::Busy)?,
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Error::AppRequired,
+                _ => Error::Busy,
+            })?,
     )
 }
 pub(super) struct Listener {
