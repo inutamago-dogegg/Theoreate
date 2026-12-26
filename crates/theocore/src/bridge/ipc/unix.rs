@@ -157,6 +157,24 @@ pub(super) struct Listener {
     _lock: File,
 }
 impl Listener {
+    /// 受け付けを終え、すでにつながっていた相手だけを返す。
+    pub(super) fn last(self) -> Vec<Stream> {
+        let _ = fs::remove_file(&self.path);
+        std::iter::from_fn(|| {
+            loop {
+                match self.socket.accept() {
+                    Ok((s, _)) => {
+                        if let Ok(s) = verify(s) {
+                            return Some(s);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => return None,
+                }
+            }
+        })
+        .collect()
+    }
     pub(super) fn bind(name: &str) -> Result<Self> {
         let path = location(name)?;
         let lock = File::options()

@@ -74,7 +74,10 @@ fn overlapped(
             if result != WAIT_OBJECT_0 {
                 // 取消要求だけでは、OS がまだ op とバッファを使っている。
                 let _ = CancelIoEx(h, Some(&op));
-                let _ = GetOverlappedResult(h, &op, &mut count, true);
+                if GetOverlappedResult(h, &op, &mut count, true).is_ok() {
+                    // 取り消す前に終わっていた。
+                    return Ok(count as usize);
+                }
                 return Err(if result == WAIT_TIMEOUT {
                     Error::Timeout
                 } else {
@@ -191,6 +194,16 @@ pub(super) struct Listener {
     name: String,
 }
 impl Listener {
+    /// 受け付けを終え、すでにつながっていた相手だけを返す。
+    pub(super) fn last(self) -> Option<File> {
+        let stop = Stop::new().ok()?;
+        stop.signal();
+        overlapped(&self.file, Some(&stop), None, |h, op| unsafe {
+            ConnectNamedPipe(h, Some(op))
+        })
+        .is_ok()
+        .then_some(self.file)
+    }
     pub(super) fn bind(name: &str) -> Result<Self> {
         Ok(Self {
             file: create(name, true)?,

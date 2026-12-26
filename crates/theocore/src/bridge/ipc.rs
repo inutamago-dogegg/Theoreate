@@ -18,6 +18,8 @@ use win as os;
 pub(super) const LIMIT: usize = 4 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(3);
+/// 閉じるとき、送っている返事を待つ上限。
+const CLOSE: Duration = Duration::from_secs(2);
 fn key(path: &Path) -> Result<String> {
     let mut digest = Sha256::new();
     digest.update(os::user()?.as_bytes());
@@ -97,7 +99,7 @@ fn timeout<T: Tool>(r: &Request) -> Duration {
     }
 }
 struct Job {
-    start: Arc<Mutex<Option<mpsc::Sender<Duration>>>>,
+    start: Arc<Mutex<Option<mpsc::Sender<Result<Duration>>>>>,
     request: Request,
     reply: mpsc::Sender<Result<Value>>,
     until: Instant,
@@ -134,12 +136,12 @@ fn serve(
     wake();
     // 期限と開始が重なったら、送信権を先に取った側の判定を使う。
     let wait = match ready.recv_timeout(until.saturating_duration_since(Instant::now())) {
-        Ok(wait) => wait,
+        Ok(wait) => wait?,
         Err(_) => {
             if start.lock().unwrap().take().is_some() {
                 return Err(Error::Timeout);
             }
-            ready.recv().map_err(|_| Error::Timeout)?
+            ready.recv().map_err(|_| Error::Timeout)??
         }
     };
     rx.recv_timeout(wait).map_err(|e| match e {
@@ -152,7 +154,7 @@ pub struct Owner {
     rx: mpsc::Receiver<Job>,
     active: Active,
     stop: Arc<os::Stop>,
-    listener: Option<thread::JoinHandle<os::Listener>>,
+    listener: Option<thread::JoinHandle<()>>,
 }
 impl Owner {
     /// 所有者がいれば指定時間まで待つ。取得するまで作品を開かない。
@@ -182,10 +184,10 @@ impl Owner {
         let listener = thread::Builder::new()
             .spawn(move || {
                 let mut workers = Vec::<thread::JoinHandle<()>>::new();
-                while let Some(mut stream) = socket.accept(&flag) {
+                let mut work = |mut stream: os::Stream| {
                     workers.retain(|w| !w.is_finished());
                     if workers.len() >= 32 {
-                        continue;
+                        return;
                     }
                     let wake = wake.clone();
                     let sender = tx.clone();
@@ -203,8 +205,17 @@ impl Owner {
                     }) {
                         workers.push(w)
                     }
+                };
+                while let Some(stream) = socket.accept(&flag) {
+                    work(stream);
                 }
-                socket
+                // 閉じる直前につながった相手にも、始めていないことを返す。
+                socket.last().into_iter().for_each(&mut work);
+                drop(tx);
+                let end = Instant::now() + CLOSE;
+                while Instant::now() < end && workers.iter().any(|w| !w.is_finished()) {
+                    thread::sleep(POLL);
+                }
             })
             .map_err(|_| Error::Busy)?;
         Ok(Self {
@@ -233,7 +244,7 @@ impl Owner {
             .lock()
             .unwrap()
             .take()
-            .is_some_and(|tx| Instant::now() < job.until && tx.send(wait).is_ok());
+            .is_some_and(|tx| Instant::now() < job.until && tx.send(Ok(wait)).is_ok());
         if started {
             let _ = job.reply.send(self.run(tool, &job.request));
         }
@@ -244,11 +255,22 @@ impl Drop for Owner {
     fn drop(&mut self) {
         self.stop.signal();
         if let Some(handle) = self.listener.take() {
+            while !handle.is_finished() {
+                match self.rx.recv_timeout(POLL) {
+                    Ok(job) => {
+                        if let Some(tx) = job.start.lock().unwrap().take() {
+                            let _ = tx.send(Err(Error::Busy));
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
             let _ = handle.join();
         }
     }
 }
-/// 所有者へ転送し、不在時は APP_ONLY が偽のときだけ作品を開く。送信後は再送しない。
+/// 所有者へ転送し、不在時は APP_ONLY が偽のときだけ作品を開く。始めていないと返ったときだけ、つなぎ直す。
 pub fn route<T: Tool>(work: &Path, r: &Request) -> Result<Value> {
     let path = canonical(work)?;
     let name = key(&path)?;
@@ -277,6 +299,11 @@ pub fn route<T: Tool>(work: &Path, r: &Request) -> Result<Value> {
                 })?;
                 #[cfg(windows)]
                 let _ = transfer(&mut stream, &mut [1], Instant::now() + WAIT, true);
+                if matches!(result, Err(Error::Busy)) && start.elapsed() < WAIT {
+                    drop(stream);
+                    thread::sleep(POLL);
+                    continue;
+                }
                 return result;
             }
             Err(Error::AppRequired | Error::Busy) if !T::APP_ONLY => {}
@@ -336,6 +363,54 @@ mod tests {
         ));
         drop(stalled);
         drop(owner);
+        std::fs::remove_dir(&path).unwrap();
+    }
+
+    #[test]
+    fn closing_owner_answers_everyone() {
+        let path =
+            std::env::temp_dir().join(format!("bridge-closing-{}-{}", std::process::id(), now()));
+        std::fs::create_dir(&path).unwrap();
+        let name = key(&canonical(&path).unwrap()).unwrap();
+        let request = Request::Status {
+            request: "一".into(),
+        };
+        // 受け取り済みで未開始、受け取りの途中、つながっただけ。
+        for case in 0..3 {
+            let owner = Owner::acquire(&path, Duration::ZERO).unwrap();
+            let start = Instant::now();
+            let mut stream = loop {
+                if let Ok(s) = os::connect(&name) {
+                    break s;
+                }
+                assert!(start.elapsed() < WAIT);
+                thread::sleep(POLL)
+            };
+            let mut data = serde_json::to_vec(&request).unwrap();
+            let mut size = (data.len() as u32).to_le_bytes();
+            let end = Instant::now() + WAIT;
+            if case < 2 {
+                transfer(&mut stream, &mut size, end, true).unwrap();
+            }
+            if case == 0 {
+                transfer(&mut stream, &mut data, end, true).unwrap();
+                thread::sleep(Duration::from_millis(100));
+            }
+            let closing = thread::spawn(move || drop(owner));
+            if case > 0 {
+                thread::sleep(Duration::from_millis(50));
+                if case == 2 {
+                    transfer(&mut stream, &mut size, end, true).unwrap();
+                }
+                transfer(&mut stream, &mut data, end, true).unwrap();
+            }
+            let reply: Result<Value> = receive(&mut stream, WAIT).unwrap();
+            assert!(matches!(reply, Err(Error::Busy)), "{case} {reply:?}");
+            #[cfg(windows)]
+            let _ = transfer(&mut stream, &mut [1], Instant::now() + WAIT, true);
+            drop(stream);
+            closing.join().unwrap();
+        }
         std::fs::remove_dir(&path).unwrap();
     }
 }
