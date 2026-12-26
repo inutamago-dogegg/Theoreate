@@ -17,7 +17,7 @@ pub(super) fn serial(id: &str) -> Option<u64> {
     .flatten()
 }
 
-fn decode<T: DeserializeOwned>(path: &Path, kind: &str) -> Result<T> {
+pub(super) fn decode<T: DeserializeOwned>(path: &Path, kind: &str) -> Result<T> {
     local(path)?;
     let data = fs::read(path).at(path)?;
     let bad = || Error::Corrupt(path.display().to_string());

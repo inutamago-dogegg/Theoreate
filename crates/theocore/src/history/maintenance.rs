@@ -82,6 +82,11 @@ impl History {
             (self.0.options.now)(),
             offset,
         );
+        let dir = &self.0.dir;
+        let known = imports::read(dir);
+        if !matches!(known, Err(Error::Newer(_))) {
+            imports::recover(dir, known, &d.catalog.points)?;
+        }
         for id in &ids {
             delete(&self.0.dir, &format!("{id}.point"))?;
         }

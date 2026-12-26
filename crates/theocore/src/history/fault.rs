@@ -88,16 +88,25 @@ fn crash_each_step() {
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let line = BufReader::new(c.stdout.take().unwrap())
-                .lines()
-                .map_while(std::result::Result::ok)
-                .find(|line| line.contains("DONE") || line.contains(&format!("STOP {n}")))
-                .unwrap();
-            let done = line.contains("DONE");
-            if !done {
-                c.kill().unwrap();
+            let stdout = c.stdout.take().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                for line in BufReader::new(stdout)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                {
+                    if line.contains("DONE") || line.contains(&format!("STOP {n}")) {
+                        let _ = tx.send(line.contains("DONE"));
+                    }
+                }
+            });
+            let signal = rx.recv_timeout(std::time::Duration::from_secs(15));
+            if !matches!(signal, Ok(true)) {
+                let _ = c.kill();
             }
-            let _ = c.wait().unwrap();
+            let status = crate::history::single::wait(&mut c);
+            let done = signal.unwrap();
+            assert!(!done || status.success());
             let mut s = open(&dir).unwrap();
             let mut restored = data(false);
             restored.insert(view(), "後".into());

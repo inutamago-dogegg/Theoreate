@@ -12,8 +12,9 @@ impl Store {
             move || Store::empty(&root, layout)?.acquire(),
         );
         let mut choice = Choice::First;
-        let result = self
-            .resume()
+        let result = h
+            .check_busy()
+            .and_then(|()| self.resume())
             .and_then(|_lock| h.open_locked(self.raw(), self.read_state(), &mut choice));
         if choice == Choice::Recorded {
             self.branch = BranchStatus::Recorded
@@ -57,6 +58,7 @@ impl History {
     /// 見ていた印を確かめ、原文と案をまとめて戻す。
     pub fn restore(&self, s: &mut Store, seen: &str, id: &str) -> Result<Restored> {
         self.check(s)?;
+        self.check_busy()?;
         let lock = s.resume()?;
         let state = s.read_state()?;
         let current = s.disk_hashes()?;

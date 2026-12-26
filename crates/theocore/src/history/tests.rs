@@ -90,6 +90,34 @@ fn raw_restore_and_old_writer() {
 }
 
 #[test]
+fn busy_restore_and_deferred_hook() {
+    let (_dir, mut s, h) = setup();
+    let id = h.branch().unwrap();
+    let p = h.prepare(s.raw(), None, &id).unwrap();
+    let seen = s.stamp();
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        h.restore(&mut s, &seen, &id),
+        Err(Error::Busy(..))
+    ));
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    drop(p);
+    let auto = h.clone();
+    s.on_commit(move |raw| {
+        let _prepared = auto.prepare(&data(false), None, &id)?;
+        auto.auto(raw).map(|_| ())
+    });
+    s.save(data(true)).unwrap();
+    assert!(matches!(s.take_warning(), Some(Error::Busy(..))));
+    assert_eq!(rows(&h).len(), 1);
+    assert_eq!(*s.raw(), data(true));
+    h.save(&data(false), Reason::Auto, None).unwrap();
+    assert_eq!(rows(&h).len(), 3);
+    h.close(&s).unwrap();
+    assert_eq!(rows(&h).len(), 4);
+}
+
+#[test]
 fn blocked_and_retry() {
     let (_dir, mut s, h) = setup();
     let id = rows(&h)[0].id.clone();

@@ -23,6 +23,8 @@ use std::{
 #[path = "history/disk.rs"]
 mod disk;
 use disk::*;
+mod imports;
+mod locking;
 #[path = "history/maintenance.rs"]
 mod maintenance;
 pub use maintenance::discard;
@@ -113,6 +115,7 @@ struct Session {
     options: Options,
     branch: Mutex<Option<String>>,
     pending: Mutex<Option<Point>>,
+    deferred: Mutex<Option<Files>>,
 }
 
 /// 保存とは独立した読み取り用の写し。
@@ -164,8 +167,7 @@ impl History {
                 .truncate(false)
                 .open(&lock)
                 .at(&lock)?;
-            file.lock().at(&lock)?;
-            Ok(file)
+            locking::acquire(file, &lock)
         })
     }
     pub(crate) fn with_lock(
@@ -181,6 +183,7 @@ impl History {
             lock: Box::new(lock),
             branch: Mutex::new(None),
             pending: Mutex::new(None),
+            deferred: Mutex::new(None),
         }))
     }
     #[cfg(feature = "store")]
@@ -188,6 +191,7 @@ impl History {
         Arc::ptr_eq(&self.0, &other.0)
     }
     fn lock(&self) -> Result<File> {
+        self.check_busy()?;
         (self.0.lock)()
     }
     fn load(&self, fresh: bool) -> Result<Disk> {
@@ -294,7 +298,11 @@ impl History {
     }
     /// 編集後に間隔を見て自動で記録する。
     pub fn auto(&self, raw: &Files) -> Result<String> {
-        self.capture(raw, Reason::Auto, None, true)
+        let result = self.capture(raw, Reason::Auto, None, true);
+        if matches!(result, Err(Error::Busy(..))) {
+            *self.0.deferred.lock().unwrap() = Some(raw.clone());
+        }
+        result
     }
     /// 間隔によらず今の形を残す。名前があれば時点に付ける。
     pub fn save(&self, raw: &Files, reason: Reason, name: Option<String>) -> Result<String> {
@@ -309,8 +317,15 @@ impl History {
     ) -> Result<String> {
         let _lock = self.lock()?;
         let mut d = self.load(false)?;
+        let deferred = self.0.deferred.lock().unwrap().take();
+        if let Some(previous) = deferred
+            && let Err(e) = self.record(&mut d, &previous, Reason::Auto, None)
+        {
+            self.0.deferred.lock().unwrap().get_or_insert(previous);
+            return Err(e);
+        }
         if use_interval && self.0.pending.lock().unwrap().is_none() {
-            let branch = self.0.branch.lock().unwrap();
+            let branch = self.branch();
             if let Some(p) = d
                 .catalog
                 .points
@@ -363,21 +378,25 @@ impl History {
         key: &str,
     ) -> Result<String> {
         let _lock = self.lock()?;
+        let hash = digest(key);
+        let dir = &self.0.dir;
+        check_dir(dir)?;
+        let known = imports::read(dir);
+        if let Ok(keys) = &known
+            && let Some(id) = keys.get(&hash)
+        {
+            return Ok(id.clone());
+        }
         let mut d = self.load(true)?;
         d.writable()?;
         if let Some(e) = d.warning.take() {
             return Err(e);
         }
-        let dir = &self.0.dir;
-        let hash = digest(key);
-        let source = format!("import:{hash}");
-        if let Some(p) =
-            d.catalog.points.iter().find(|p| {
-                p.request.as_ref().and_then(|r| r["id"].as_str()) == Some(source.as_str())
-            })
-        {
-            return Ok(p.id.clone());
+        let mut keys = imports::recover(dir, known, &d.catalog.points)?;
+        if let Some(id) = keys.get(&hash) {
+            return Ok(id.clone());
         }
+        let source = format!("import:{hash}");
         let branch = self
             .branch()
             .or_else(|| d.catalog.points.last().map(|p| p.branch.clone()));
@@ -411,6 +430,8 @@ impl History {
         }
         self.publish(&mut d, &point)?;
         *self.0.branch.lock().unwrap() = Some(point.branch);
+        keys.insert(hash, id.clone());
+        imports::write(dir, &keys)?;
         Ok(id)
     }
     fn publish(&self, d: &mut Disk, p: &Point) -> Result<()> {
@@ -436,16 +457,17 @@ impl History {
         if d.catalog.points.is_empty() {
             put(dir, ".gitignore", b"*\n")?;
         }
-        let mut pending = self.0.pending.lock().unwrap();
+        let pending = self.0.pending.lock().unwrap().clone();
         if let Some(p) = pending.as_ref() {
             d.catalog.last = d.catalog.last.max(serial(&p.id).unwrap());
             self.publish(d, p)?;
-            *pending = None;
+            *self.0.pending.lock().unwrap() = None;
         }
         let now = (self.0.options.now)();
-        let mut branch = self.0.branch.lock().unwrap();
+        let mut branch = self.branch();
         if branch.is_none() {
-            *branch = d.catalog.points.last().map(|p| p.branch.clone());
+            branch = d.catalog.points.last().map(|p| p.branch.clone());
+            *self.0.branch.lock().unwrap() = branch.clone();
         }
         let last = d
             .catalog
@@ -480,7 +502,7 @@ impl History {
             };
             let result = self.publish(d, &p);
             if result.is_ok() || d.catalog.points.iter().any(|q| q.id == id) {
-                *branch = Some(p.branch)
+                *self.0.branch.lock().unwrap() = Some(p.branch)
             }
             result?;
             id
@@ -525,6 +547,7 @@ impl History {
         id: &str,
         validate: impl FnOnce(&Files) -> Result<()>,
     ) -> Result<Prepared> {
+        let reservation = locking::Reservation::new(&self.0.dir)?;
         let mut state = state.unwrap_or_else(State::new_record);
         let mut d = self.load(true)?;
         d.writable()?;
@@ -581,6 +604,7 @@ impl History {
 
         Ok(Prepared {
             _lock: lock,
+            _reservation: reservation,
             history: self.clone(),
             disk: d,
             point,
@@ -592,6 +616,7 @@ impl History {
 /// 一回の確定に使う原文と案。確定前に破棄した場合は開き直して照合する。
 pub struct Prepared {
     _lock: File,
+    _reservation: locking::Reservation,
     history: History,
     disk: Disk,
     point: Point,

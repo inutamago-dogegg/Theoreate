@@ -1,7 +1,8 @@
 use super::*;
 use std::{
-    process::Command,
+    process::{Child, Command, ExitStatus},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 struct Temp(PathBuf);
 impl Temp {
@@ -51,6 +52,19 @@ fn import(h: &History) -> String {
     h.import(&raw("昔"), 20, Reason::Auto, Some("元".into()), "old")
         .unwrap()
 }
+pub(super) fn wait(c: &mut Child) -> ExitStatus {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = c.try_wait().unwrap() {
+            return status;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            let _ = c.kill();
+            panic!("子の終了待ち");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 #[test]
 fn worker() {
     let Some(dir) = std::env::var_os("THEO_SINGLE_DIR") else {
@@ -63,6 +77,16 @@ fn worker() {
         .parse::<usize>()
         .unwrap();
     let action = std::env::var("THEO_SINGLE_ACTION").unwrap();
+    if action == "hold" {
+        let _lock = h.lock().unwrap();
+        fs::write(dir.join("ready"), []).unwrap();
+        let start = Instant::now();
+        while !dir.join("release").exists() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        return;
+    }
     if action == "write" {
         h.open(&raw("開始"), None).unwrap();
         for i in 0..8 {
@@ -106,11 +130,12 @@ fn crash_and_reopen() {
                 serde_json::to_vec(&(raw("編集"), None::<String>)).unwrap(),
             )
             .unwrap();
-            let status = child(&dir.0, action, n).status().unwrap();
+            let status = wait(&mut child(&dir.0, action, n).spawn().unwrap());
             assert!(status.success() || status.code() == Some(83));
             let h = history(&dir.0);
             if action == "import" {
                 let id = import(&h);
+                assert_eq!(imports::read(&h.0.dir).unwrap()[&digest("old")], id);
                 assert_eq!(import(&h), id);
                 let list = h.reader().unwrap().list();
                 assert_eq!(list.len(), 2);
@@ -154,8 +179,8 @@ fn concurrent_processes() {
     h.open(&raw("開始"), None).unwrap();
     let mut a = child(&dir.0, "write", 1).spawn().unwrap();
     let mut b = child(&dir.0, "write", 2).spawn().unwrap();
-    assert!(a.wait().unwrap().success());
-    assert!(b.wait().unwrap().success());
+    assert!(wait(&mut a).success());
+    assert!(wait(&mut b).success());
     let mut r = h.reader().unwrap();
     let mut labels = BTreeSet::new();
     for entry in r.list() {
@@ -287,8 +312,141 @@ fn imported_points_prune_by_time() {
         },
     );
     assert_eq!(later.prune(0).unwrap(), 1);
+    assert_eq!(
+        later
+            .import(&raw("一"), 10, Reason::Auto, None, "1")
+            .unwrap(),
+        old
+    );
+    assert_eq!(later.reader().unwrap().list().len(), 3);
     let mut reader = h.reader().unwrap();
     assert!(matches!(reader.read(&old, None), Err(Error::Unknown(_))));
     assert_eq!(reader.read(&newest, None).unwrap(), raw("二"));
     assert_eq!(reader.read(&named, None).unwrap(), raw("昔"));
+}
+
+#[test]
+fn many_import_keys() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("今"), None).unwrap();
+    let keys: Files = (1..=4000)
+        .map(|i| (digest(i.to_string()), format!("{i:06}-12345678")))
+        .collect();
+    imports::write(&h.0.dir, &keys).unwrap();
+    assert!(fs::metadata(h.0.dir.join("imports")).unwrap().len() < 256 * 1024);
+    assert_eq!(
+        h.import(&raw("昔"), 1, Reason::Auto, None, "4000").unwrap(),
+        "004000-12345678"
+    );
+    assert_eq!(h.reader().unwrap().list().len(), 1);
+}
+
+#[test]
+fn import_damage_and_newer() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("今"), None).unwrap();
+    let id = import(&h);
+    let path = h.0.dir.join("imports");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(import(&h), id);
+    let mut changed = fs::read(&path).unwrap();
+    *changed.last_mut().unwrap() ^= 1;
+    for (i, bytes) in [
+        vec![],
+        b"?".to_vec(),
+        changed,
+        encode("imports", &vec![1]),
+        encode("imports", &Files::from([("?".into(), id.clone())])),
+        encode("imports", &Files::from([(digest("old"), "?".into())])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(&path, bytes).unwrap();
+        h.open(&raw("今"), None).unwrap();
+        h.save(&raw(&i.to_string()), Reason::Auto, None).unwrap();
+        assert!(matches!(
+            h.import(&raw("昔"), 20, Reason::Auto, None, "old"),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(import(&h), id);
+    }
+    let newer = b"theo-history 2 imports unknown\n";
+    fs::write(&path, newer).unwrap();
+    h.open(&raw("今"), None).unwrap();
+    h.save(&raw("次"), Reason::Auto, None).unwrap();
+    h.prune(0).unwrap();
+    assert!(matches!(
+        h.import(&raw("昔"), 20, Reason::Auto, None, "old"),
+        Err(Error::Newer(_))
+    ));
+    assert_eq!(fs::read(path).unwrap(), newer);
+}
+
+fn busy<T>(result: Result<T>) {
+    assert!(matches!(result, Err(Error::Busy(..))));
+}
+
+fn during_prepare(h: &History, id: &str) {
+    let start = Instant::now();
+    busy(h.save(&raw("次"), Reason::Auto, None));
+    busy(h.label(id, None));
+    busy(h.prune(0));
+    busy(h.compact());
+    busy(h.prepare(&raw("今"), None, id));
+    busy(h.request_status(None, "番号", None));
+    busy(h.import(&raw("昔"), 1, Reason::Auto, None, "old"));
+    busy(h.auto(&raw("後回し")));
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn prepared_is_busy_until_drop_or_done() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("今"), None).unwrap();
+    let id = h.branch().unwrap();
+    for done in [false, true] {
+        let p = h.prepare(&raw("編集"), None, &id).unwrap();
+        during_prepare(&h, &id);
+        std::thread::scope(|s| {
+            s.spawn(|| during_prepare(&h, &id));
+            s.spawn(|| during_prepare(&history(&dir.0), &id));
+        });
+        if done {
+            p.done().unwrap();
+        } else {
+            drop(p);
+        }
+        h.save(&raw("次"), Reason::Auto, None).unwrap();
+        let mut r = h.reader().unwrap();
+        let list = r.list();
+        assert_eq!(
+            r.read(&list[list.len() - 2].id, None).unwrap(),
+            raw("後回し")
+        );
+    }
+}
+
+#[test]
+fn other_process_releases_lock() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    let mut c = child(&dir.0, "hold", 0).spawn().unwrap();
+    let start = Instant::now();
+    while !dir.0.join("ready").exists() {
+        assert!(c.try_wait().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let start = Instant::now();
+    let result = h.save(&raw("今"), Reason::Auto, None);
+    let elapsed = start.elapsed();
+    fs::write(dir.0.join("release"), []).unwrap();
+    assert!(wait(&mut c).success());
+    busy(result);
+    assert!(elapsed < Duration::from_secs(1));
+    h.save(&raw("次"), Reason::Auto, None).unwrap();
 }
