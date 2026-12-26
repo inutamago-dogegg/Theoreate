@@ -64,7 +64,10 @@ fn writer_records_without_notification() {
             s.commit_request(&mark, "big", "b", None, data(true), "x".repeat(256 * 1024)),
             Err(Error::RequestTooLarge)
         ));
-        assert_eq!(s.request_status("big", None)?, RequestStatus::NotConfirmed);
+        assert_eq!(
+            s.request_status("big", Some(u64::MAX))?,
+            RequestStatus::NotConfirmed
+        );
         Ok(())
     })
     .unwrap()
@@ -99,6 +102,16 @@ fn damaged_missing_and_future() {
             if let Some(b) = bytes {
                 assert_eq!(fs::read(dir.join("damaged-state-1.json")).unwrap(), b);
             }
+            // 作り直した後も、失われた記録の番号を「確定していない」と答えない。
+            s.commit_request(&s.stamp(), "new", "b", None, data(false), String::new())
+                .unwrap();
+            for time in [None, Some(1)] {
+                assert_eq!(s.request_status("x", time).unwrap(), RequestStatus::Unknown);
+            }
+            assert!(matches!(
+                s.request_status("new", None).unwrap(),
+                RequestStatus::Confirmed(_)
+            ));
         }
     }
 }
