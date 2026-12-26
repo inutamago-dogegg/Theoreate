@@ -235,13 +235,13 @@ public sealed class QueueJob : IDisposable {
 
 # 呼び出した側が先に消えたら、待つのも動かすのもやめる。
 $parent = $null
+$self = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
+$p = Get-Process -Id $self.ParentProcessId -ErrorAction SilentlyContinue
 try {
-    $self = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
-    $p = Get-Process -Id $self.ParentProcessId
-    [void]$p.Handle
-    if ($p.StartTime -le (Get-Process -Id $PID).StartTime) { $parent = $p }
+    if ($p) { [void]$p.Handle; if ($p.StartTime -le (Get-Process -Id $PID).StartTime) { $parent = $p } else { $p = $null } }
 }
-catch { }
+catch { $p = $true } # 別の権限で動く呼び出し元は見張れない。枠の後始末には影響しない。
+if (-not $p) { Write-Line '[queue] 呼び出した側がすでに終わっています'; exit $ORPHAN }
 
 $me = [pscustomobject]@{
     id = '{0:D20}-{1}' -f [DateTime]::UtcNow.Ticks, $PID; tool = $Tool; kind = $Kind; minutes = $Minutes

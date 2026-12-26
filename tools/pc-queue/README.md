@@ -9,7 +9,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\user\WorkSpace\Soft
 
 - `-Tool` は Theopuzzle、Theocore、Theorenone、Theorenderer、Theotale。実行する場所は、呼んだときのフォルダ。
 - 通すもの: cargo の build、test、check、clippy、run(`-Kind build`)と、窓の試験(`-Kind window`)。`cargo fmt` と文書はそのままでよい。窓の試験は、先に build で作り終えてから、試験だけを window で通す。
-- 待つ時間があるので、裏で動かす。呼び出した側が終わると、待つのも動かすのもやめる。
+- 待つ時間があるので、裏で動かす。呼び出した側が終わると、待つのも動かすのもやめる。呼んですぐ終わるシェルからの切り離し起動はできない。
 - `-Minutes`(既定は build 40、window 30)は、待つ時間を含めず、枠に入ってからの上限。
 - 処理の中からもう一度この入口を呼ばない(断る)。
 - 全員が同じ時に切り替える。通さない普通のビルドが動いている間は、低い優先度で動くこちらがほとんど進まない。
