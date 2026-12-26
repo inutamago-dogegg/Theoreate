@@ -82,7 +82,7 @@ impl Store {
     }
     pub(super) fn name(&self, k: &str) -> Result<()> {
         valid(k)?;
-        if !(self.layout.accepts)(k) || self.reserved(k) {
+        if self.reserved(k) || !(self.layout.accepts)(k) {
             return Err(Error::Invalid(k.into()));
         }
         Ok(())
@@ -96,7 +96,7 @@ impl Store {
             && parts.next().is_none_or(|n| {
                 matches!(
                     n.to_ascii_lowercase().as_str(),
-                    "lock" | "commit.json" | "previous.json" | "staging"
+                    "lock" | "commit.json" | "previous.json" | "state.json" | "staging"
                 ) || n.to_ascii_lowercase().starts_with("damaged-")
             })
     }
@@ -160,7 +160,10 @@ impl Store {
             unique(p.keys())?;
             for k in p.keys() {
                 valid(k)?;
-                if k != &self.previous_name() && self.name(k).is_err() {
+                if k != &self.previous_name()
+                    && k != &self.internal("state.json")
+                    && self.name(k).is_err()
+                {
                     return Err(Error::Unknown(k.clone()));
                 }
                 self.path(k)?;
@@ -236,13 +239,17 @@ impl Store {
         step()
     }
     pub(super) fn backup(&self) -> Result<Option<Files>> {
+        Ok(self.backup_parts()?.map(|(files, _)| files))
+    }
+    fn backup_parts(&self) -> Result<Option<(Files, Option<String>)>> {
         let n = self.previous_name();
         let Some(data) = optional(&self.path(&n)?)? else {
             return Ok(None);
         };
-        let files = serde_json::from_str(&data).map_err(|_| Error::Corrupt(n))?;
+        let mut files: Files = serde_json::from_str(&data).map_err(|_| Error::Corrupt(n))?;
+        let state = files.remove(&self.internal("state.json"));
         self.validate(&files)?;
-        Ok(Some(files))
+        Ok(Some((files, state)))
     }
     /// 開けない作品でも直前の原文を読み出す。
     pub fn previous(root: &Path, layout: Layout) -> Result<Files> {
@@ -259,8 +266,8 @@ impl Store {
     ) -> Result<PathBuf> {
         let mut s = Self::empty(root, layout)?;
         let _lock = s.lock()?;
-        let prev = s
-            .backup()?
+        let (prev, state) = s
+            .backup_parts()?
             .ok_or_else(|| Error::Corrupt(s.previous_name()))?;
         let head = s.path(layout.head)?;
         let bytes = match fs::read(&head) {
@@ -269,6 +276,10 @@ impl Store {
         };
         let current = check(&prev, bytes.as_deref())?;
         let mut patch: Patch = prev.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        if let Some(data) = state {
+            s.check_state_version()?;
+            patch.insert(s.internal("state.json"), Some(data));
+        }
         for k in current {
             s.name(&k)?;
             patch.entry(k).or_insert(None);

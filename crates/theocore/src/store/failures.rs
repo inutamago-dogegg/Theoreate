@@ -48,6 +48,9 @@ fn child() {
         std::env::var("THEO_STORE_STEP").unwrap().parse().unwrap(),
     );
     match std::env::var("THEO_STORE_ACTION").unwrap().as_str() {
+        "numbered" => {
+            numbered(&mut s).unwrap();
+        }
         "save" => s.save(data(true)).unwrap(),
         "extra1" => s.save(extra(1)).unwrap(),
         "extra2" => s.save(extra(2)).unwrap(),
@@ -78,6 +81,56 @@ fn kill(p: &Path, action: &str, n: usize) {
         c.kill().unwrap();
     }
     assert!(!c.wait().unwrap().success() && found, "{action} {n}");
+}
+
+fn numbered(s: &mut Store) -> Result<Confirmation> {
+    s.commit_request(
+        &stamp(L, &data(false)),
+        "n",
+        "body",
+        None,
+        data(true),
+        "済".into(),
+    )
+}
+
+#[test]
+fn numbered_recovery() {
+    let p = Folder::new();
+    let mut s = Store::create(&p, L, data(false)).unwrap();
+    watch(&mut s, 0);
+    let expected = numbered(&mut s).unwrap();
+    assert_eq!(COUNT.get(), 19);
+    for n in 1..=19 {
+        for crash in [true, false] {
+            let dir = Folder::new();
+            let mut original = Store::create(&dir, L, data(false)).unwrap();
+            if crash {
+                kill(&dir, "numbered", n);
+            } else {
+                watch(&mut original, n);
+                assert!(matches!(numbered(&mut original), Err(Error::Full(..))));
+                inject(0);
+            }
+            let mut reopened = open(&dir).unwrap();
+            assert_eq!(reopened.raw(), &data(n >= 3));
+            let status = reopened.request_status("n", None).unwrap();
+            assert_eq!(
+                status,
+                if n >= 3 {
+                    RequestStatus::Confirmed(expected.clone())
+                } else {
+                    RequestStatus::Unknown
+                }
+            );
+            let retry = if crash { &mut reopened } else { &mut original };
+            watch(retry, 0);
+            assert_eq!(numbered(retry).unwrap(), expected);
+            assert_eq!(COUNT.get(), if n >= 3 { 0 } else { 19 });
+            assert_eq!(open(&dir).unwrap().raw(), &data(true));
+            assert_eq!(Store::previous(&dir, L).unwrap(), data(false));
+        }
+    }
 }
 fn extra(count: usize) -> Files {
     let mut f = data(true);

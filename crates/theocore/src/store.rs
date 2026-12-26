@@ -8,7 +8,9 @@ use std::{
     path::{Path, PathBuf},
     thread,
 };
+pub(crate) mod state;
 mod transaction;
+pub use state::{BranchStatus, Confirmation, RequestStatus, stamp};
 use transaction::*;
 mod binary;
 pub use binary::replace_file;
@@ -37,6 +39,13 @@ pub struct Layout {
 /// 保存失敗の種類。入出力の失敗には元のエラーを保持する。
 #[derive(Debug)]
 pub enum Error {
+    RequestMismatch,
+    RequestTooLarge,
+    RequestExpired,
+    Stale {
+        current: String,
+        changed: Option<Vec<String>>,
+    },
     Changed(String),
     Invalid(String),
     Unknown(String),
@@ -112,6 +121,8 @@ pub struct Store {
     root: PathBuf,
     layout: Layout,
     raw: Files,
+    stamps: state::Stamps,
+    branch: BranchStatus,
     canonical: Files,
     pending: Option<(Patch, Files)>,
     hook: Option<Hook>,
@@ -129,6 +140,8 @@ impl Store {
             root: root.into(),
             layout,
             raw: Files::new(),
+            stamps: state::Stamps::default(),
+            branch: BranchStatus::Unknown,
             canonical: Files::new(),
             pending: None,
             hook: None,
@@ -160,6 +173,7 @@ impl Store {
     ) -> Result<Self> {
         let mut s = Self::empty(root, layout)?;
         let _lock = s.lock()?;
+        s.inspect_state();
         let (raw, canonical) = load(&|n| s.read(n))?;
         s.adopt(raw, canonical)?;
         Ok(s)
@@ -187,6 +201,10 @@ impl Store {
         self.warning.take()
     }
     fn finish(&mut self, patch: Patch, next: Files) {
+        if patch.is_empty() {
+            return;
+        }
+        self.stamps.update(self.layout, &patch);
         for (k, v) in patch {
             if let Some(v) = v {
                 self.raw.insert(k, v);
@@ -231,10 +249,23 @@ impl Store {
     }
     fn save_locked(&mut self, next: Files) -> Result<()> {
         let _lock = self.resume()?;
+        let mut patch = self.changes(&next)?;
+        if patch.is_empty() {
+            return Ok(());
+        }
+        self.check_disk(&patch)?;
+        if !self.raw.is_empty() && patch.keys().any(|k| !(self.layout.ephemeral)(k)) {
+            let prev = self.previous_name();
+            self.path(&prev)?;
+            patch.insert(prev, Some(json(&self.raw)));
+        }
+        self.commit_patch(patch, next)
+    }
+    fn changes(&self, next: &Files) -> Result<Patch> {
         let mut patch = Patch::new();
         // 両方とも名前順なので、変更のないカードを一枚ずつ検索し直さない。
         let mut old = self.canonical.iter().peekable();
-        for (k, v) in &next {
+        for (k, v) in next {
             while let Some((removed, _)) = old.next_if(|(name, _)| *name < k) {
                 patch.insert(removed.clone(), None);
             }
@@ -246,12 +277,15 @@ impl Store {
             patch.insert(removed.clone(), None);
         }
         if patch.is_empty() {
-            return Ok(());
+            return Ok(patch);
         }
         if patch.keys().any(|k| !self.canonical.contains_key(k)) {
             unique(next.keys())?;
         }
         unique(patch.keys())?;
+        Ok(patch)
+    }
+    fn check_disk(&self, patch: &Patch) -> Result<()> {
         let head = self.layout.head;
         for k in
             std::iter::once(head).chain(patch.keys().map(String::as_str).filter(|k| *k != head))
@@ -264,14 +298,13 @@ impl Store {
                 return Err(Error::Changed(k.into()));
             }
         }
-        let prev = self.previous_name();
-        if !self.raw.is_empty() && patch.keys().any(|k| !(self.layout.ephemeral)(k)) {
-            self.path(&prev)?;
-            patch.insert(prev.clone(), Some(json(&self.raw)));
-        }
+        Ok(())
+    }
+    fn commit_patch(&mut self, mut patch: Patch, next: Files) -> Result<()> {
         let mut committed = false;
         let result = self.transaction(&patch, &mut committed);
-        patch.remove(&prev);
+        patch.remove(&self.previous_name());
+        patch.remove(&self.internal("state.json"));
         if let Err(e) = result {
             if committed {
                 self.pending = Some((patch, next));
@@ -296,6 +329,9 @@ impl Store {
         let mut disk = self.raw.clone();
         let mut changed = Vec::new();
         for k in names {
+            if k.eq_ignore_ascii_case(&self.internal("state.json")) {
+                continue;
+            }
             let v = self.read(k)?;
             if v.as_ref() != disk.get(k) {
                 changed.push(k.to_owned());
@@ -317,6 +353,7 @@ impl Store {
         for files in [&raw, &canonical] {
             self.validate(files)?;
         }
+        self.stamps.adopt(self.layout, &self.raw, &raw);
         let old = std::mem::replace(&mut self.raw, raw);
         if self.notify && self.displaced.is_none() {
             self.displaced = Some(old);
