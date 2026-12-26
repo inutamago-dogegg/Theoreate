@@ -375,7 +375,7 @@ impl Store {
             );
             patch.insert(prev, Some(json(&files)));
         }
-        patch.insert(name, serde_json::to_string(state).unwrap());
+        patch.insert(name, Some(serde_json::to_string(state).unwrap()));
         Ok(())
     }
 
