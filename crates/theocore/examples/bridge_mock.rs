@@ -146,6 +146,10 @@ impl<const GRID: bool, const LIVE: bool> Tool for Mock<GRID, LIVE> {
         if flag("--slow") {
             std::thread::sleep(Duration::from_millis(600))
         }
+        // 試験が目印を消すまで確定を待つ。
+        while self.dir.join("hold").exists() {
+            std::thread::sleep(Duration::from_millis(5))
+        }
         let next = State {
             revision: self.state.revision + u64::from(m != Mode::Diff),
             data: if m == Mode::Diff {
