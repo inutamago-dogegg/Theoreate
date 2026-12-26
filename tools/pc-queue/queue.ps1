@@ -46,9 +46,10 @@ function Get-Label([string]$slot) { if ($slot -eq 'window') { '窓' } else { "�
 
 $first = 'Theopuzzle', 'Theocore'
 $rest = 'Theorenone', 'Theorenderer', 'Theotale'
+# Theopuzzle と Theocore は区別せず来た順。ほかは $rest の順。
 function Select-Waiting($all, [string]$kind, $order) {
     @($all | Where-Object { -not $_.slot -and $_.kind -eq $kind -and $order -contains $_.tool } |
-            Sort-Object { [array]::IndexOf($order, $_.tool) }, { [long]$_.created }, id)
+            Sort-Object { if ($first -contains $_.tool) { -1 } else { [array]::IndexOf($order, $_.tool) } }, { [long]$_.created }, id)
 }
 # 空いた枠に入る札を決める。誰が計算しても同じ答えになる。
 function Get-Plan($all) {

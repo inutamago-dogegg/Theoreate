@@ -18,7 +18,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\user\WorkSpace\Soft
 
 - ビルドは同時に二本。cargo は `-j 3` まで(二本で6、12コアの半分)。省けば3、4以上を書くと3に下げて一行知らせる。窓の試験は別枠で一度に一つ。
 - どちらも普通の優先度で動かす(子プロセスも)。低い優先度では、本人のアプリとCodexがCPUを使い切っている間、まったく進まなかった(同じ計算の15秒で、低いと0.3秒、普通だと9秒。2026-12-27)。
-- 枠1は Theopuzzle、Theocore の順。どちらも待っていなければ、ほかも使える。枠2は Theorenone、Theorenderer、Theotale の順。どれも待っていなければ、Theopuzzle と Theocore も使える。同じツールの中は来た順。窓は五つを上の順で並べる。
+- 枠1は Theopuzzle と Theocore を来た順に。どちらも待っていなければ、ほかも使える。枠2は Theorenone、Theorenderer、Theotale の順。どれも待っていなければ、Theopuzzle と Theocore も使える。同じツールの中は来た順。窓は Theopuzzle と Theocore を来た順に、その後にほかを上の順で並べる。
 - 終わったら、残った子プロセスも終わらせてから枠を空ける。
 
 ## 終了コード
