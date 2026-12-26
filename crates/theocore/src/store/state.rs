@@ -12,7 +12,7 @@ const RECENT: usize = 16;
 const LIMIT: usize = 256 * 1024;
 const AGE: u64 = 30 * 86_400_000;
 
-fn hex(bytes: impl IntoIterator<Item = u8>) -> String {
+pub(super) fn hex(bytes: impl IntoIterator<Item = u8>) -> String {
     let mut out = String::with_capacity(64);
     for byte in bytes {
         write!(out, "{byte:02x}").unwrap();
@@ -88,7 +88,7 @@ impl Stamps {
         self.update(layout, &patch);
     }
 
-    fn stale(&self, seen: &str, disk: &Files) -> Error {
+    pub(super) fn stale(&self, seen: &str, disk: &Files) -> Error {
         let base = if seen == mark(&self.hashes) {
             Some(&self.hashes)
         } else {
@@ -167,7 +167,7 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self {
             format: 1,
             branch: None,
@@ -253,6 +253,17 @@ impl Store {
         }
     }
 
+    fn history_unknown(&self) -> bool {
+        #[cfg(feature = "history")]
+        {
+            self.history.is_some() && self.branch == BranchStatus::Unknown
+        }
+        #[cfg(not(feature = "history"))]
+        {
+            false
+        }
+    }
+
     fn has_branch(&self, state: &State) -> bool {
         state.branch.as_deref().is_some_and(|b| !b.is_empty())
             && self
@@ -305,7 +316,7 @@ impl Store {
                     let status = state.status(id, time);
                     if status == RequestStatus::NotConfirmed
                         && state.branch.is_some()
-                        && !s.has_branch(&state)
+                        && (!s.has_branch(&state) || s.history_unknown())
                     {
                         return Ok(RequestStatus::Unknown);
                     }
@@ -318,7 +329,7 @@ impl Store {
     }
 
     // 別の書き手による追加も検出する。原文が同じなら照合値を再利用する。
-    fn disk_hashes(&self) -> Result<Files> {
+    pub(super) fn disk_hashes(&self) -> Result<Files> {
         let mut hashes = self.stamps.hashes.clone();
         let mut names: BTreeSet<_> = hashes.keys().cloned().collect();
         for dir in ["", self.layout.workspace]

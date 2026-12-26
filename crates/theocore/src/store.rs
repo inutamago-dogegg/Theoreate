@@ -14,6 +14,9 @@ pub use state::{BranchStatus, Confirmation, RequestStatus, stamp};
 use transaction::*;
 mod binary;
 pub use binary::replace_file;
+#[cfg(feature = "history")]
+#[path = "history.rs"]
+pub mod history;
 mod writer;
 pub use writer::{Receipt, Writer};
 #[cfg(test)]
@@ -126,6 +129,8 @@ pub struct Store {
     canonical: Files,
     pending: Option<(Patch, Files)>,
     hook: Option<Hook>,
+    #[cfg(feature = "history")]
+    history: Option<history::History>,
     queued: bool,
     notify: bool,
     displaced: Option<Files>,
@@ -145,6 +150,8 @@ impl Store {
             canonical: Files::new(),
             pending: None,
             hook: None,
+            #[cfg(feature = "history")]
+            history: None,
             queued: false,
             notify: false,
             displaced: None,

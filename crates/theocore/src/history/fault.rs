@@ -1,0 +1,141 @@
+use super::*;
+use crate::store::failures::inject;
+use std::{
+    io::{BufRead, BufReader},
+    process::{Command, Stdio},
+};
+
+#[test]
+fn child() {
+    let Some(path) = std::env::var_os("THEO_HISTORY_CHILD") else {
+        return;
+    };
+    let mut s = open(Path::new(&path)).unwrap();
+    let action = std::env::var("THEO_STORE_ACTION").unwrap();
+    let edit = matches!(action.as_str(), "record" | "restore");
+    let clock = Arc::new(AtomicU64::new(if edit { 5 } else { 40 * DAY }));
+    let (h, _) = s.history(Options {
+        now: options(&clock).now,
+        ..Options::default()
+    });
+    if edit {
+        s.save(edited()).unwrap();
+    }
+    let id = rows(&h)[0].id.clone();
+    let n = std::env::var("THEO_STORE_STEP").unwrap().parse().unwrap();
+    inject(n);
+    s.on_step(|_| step().map_err(|_| io::Error::other("fault")));
+    match action.as_str() {
+        "record" => {
+            h.named(&s, "名".into()).unwrap();
+        }
+        "restore" => {
+            let seen = s.stamp();
+            h.restore(&mut s, &seen, &id).unwrap();
+        }
+        "prune" => {
+            assert_eq!(h.prune(0).unwrap(), 1);
+        }
+        "compact" => {
+            assert_eq!(h.compact().unwrap(), 1);
+        }
+        _ => unreachable!(),
+    }
+    println!("DONE");
+}
+
+fn edited() -> Files {
+    let mut raw = data(true);
+    raw.insert(L.head.into(), "確定前".into());
+    raw
+}
+
+fn prepare(action: &str) -> Folder {
+    let dir = Folder::new();
+    let clock = Arc::new(AtomicU64::new(1));
+    let mut s = Store::create(&dir, L, data(false)).unwrap();
+    let (h, _) = s.history(options(&clock));
+    clock.store(2, Ordering::Relaxed);
+    let mut a = data(true);
+    a.insert(L.head.into(), "途中".into());
+    a.insert("extra.json".into(), "途中2".into());
+    s.save(a).unwrap();
+    clock.store(3, Ordering::Relaxed);
+    let mut b = data(true);
+    b.insert("extra.json".into(), "途中2".into());
+    s.save(b).unwrap();
+    clock.store(4, Ordering::Relaxed);
+    s.save(data(true)).unwrap();
+    if action == "compact" {
+        clock.store(40 * DAY, Ordering::Relaxed);
+        assert_eq!(h.prune(0).unwrap(), 1);
+    }
+    dir
+}
+
+#[test]
+fn crash_each_step() {
+    for action in ["record", "restore", "prune", "compact"] {
+        for n in 1.. {
+            let dir = prepare(action);
+            let mut c = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store::history::tests::fault::child",
+                    "--nocapture",
+                ])
+                .env("THEO_HISTORY_CHILD", &*dir)
+                .env("THEO_STORE_CHILD", &*dir)
+                .env("THEO_STORE_ACTION", action)
+                .env("THEO_STORE_STEP", n.to_string())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let line = BufReader::new(c.stdout.take().unwrap())
+                .lines()
+                .map_while(std::result::Result::ok)
+                .find(|line| line.contains("DONE") || line.contains(&format!("STOP {n}")))
+                .unwrap();
+            let done = line.contains("DONE");
+            if !done {
+                c.kill().unwrap();
+            }
+            let _ = c.wait().unwrap();
+            let mut s = open(&dir).unwrap();
+            let mut restored = data(false);
+            restored.insert(view(), "後".into());
+            if matches!(action, "record" | "restore") {
+                assert!(s.raw() == &edited() || (action == "restore" && s.raw() == &restored));
+            } else {
+                assert_eq!(s.raw(), &data(true));
+            }
+            let changed = s.raw() == &restored;
+            if changed {
+                assert_eq!(s.branch_status(), BranchStatus::Recorded);
+            }
+            let (h, _) = s.history(Options::default());
+            let mut reader = h.reader().unwrap();
+            let list = reader.list();
+            assert!(
+                list.len()
+                    >= if matches!(action, "prune" | "compact") {
+                        3
+                    } else {
+                        4
+                    }
+            );
+            if changed {
+                assert_eq!(
+                    list.last().unwrap().point.as_ref().unwrap().reason,
+                    Reason::Restored
+                );
+            }
+            for entry in list {
+                reader.read(&entry.id, None).unwrap();
+            }
+            if done {
+                break;
+            }
+        }
+    }
+}

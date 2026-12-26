@@ -5,6 +5,8 @@ pub mod bridge;
 mod name;
 #[cfg(feature = "store")]
 pub mod store;
+#[cfg(feature = "history")]
+pub use store::history;
 #[cfg(all(unix, any(feature = "store", feature = "works")))]
 mod sync;
 #[cfg(feature = "works")]

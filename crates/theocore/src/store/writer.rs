@@ -41,6 +41,12 @@ impl Writer {
                     }
                     store.flush_hook();
                 }
+                #[cfg(feature = "history")]
+                if let Some(history) = store.history.clone()
+                    && let Err(e) = history.close(&store)
+                {
+                    store.warning = Some(e);
+                }
                 store.take_warning().map_or(Ok(()), Err)
             })
             .at(Path::new(""))?;

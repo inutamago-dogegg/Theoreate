@@ -96,7 +96,7 @@ impl Store {
             && parts.next().is_none_or(|n| {
                 matches!(
                     n.to_ascii_lowercase().as_str(),
-                    "lock" | "commit.json" | "previous.json" | "state.json" | "staging"
+                    "lock" | "commit.json" | "previous.json" | "state.json" | "staging" | "history"
                 ) || n.to_ascii_lowercase().starts_with("damaged-")
             })
     }

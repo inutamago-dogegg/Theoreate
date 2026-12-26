@@ -1,0 +1,153 @@
+use super::*;
+
+const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
+
+/// 番号順の時点から間引く番号を選ぶ。地域のずれは UTC からの分数。
+pub fn discard(points: &[Point], labels: &Files, now: u64, offset: i32) -> BTreeSet<String> {
+    let mut protected = BTreeSet::new();
+    let mut heads = BTreeMap::new();
+    for p in points {
+        heads.insert(&p.branch, &p.id);
+        if p.id == p.branch || p.reason == Reason::Branch {
+            protected.insert(&p.id);
+            protected.extend(p.parent.iter());
+        }
+    }
+    protected.extend(heads.into_values());
+    let mut buckets = BTreeMap::new();
+    let mut remove = BTreeSet::new();
+    for p in points {
+        let age = now.saturating_sub(p.time);
+        if age < DAY || protected.contains(&p.id) || labels.contains_key(&p.id) {
+            continue;
+        }
+        match p.reason {
+            Reason::Auto | Reason::Opened => (),
+            Reason::BeforeRestore | Reason::Restored | Reason::BeforeAi if age >= 30 * DAY => (),
+            _ => continue,
+        }
+        let width = if age < 7 * DAY { HOUR } else { DAY };
+        let local = i128::from(p.time) + i128::from(offset) * 60_000;
+        let key = (&p.branch, width, local.div_euclid(i128::from(width)));
+        let newest = buckets.entry(key).or_insert(p);
+        if newest.id != p.id {
+            let older = if newest.time <= p.time {
+                std::mem::replace(newest, p)
+            } else {
+                p
+            };
+            remove.insert(older.id.clone());
+        }
+    }
+    remove
+}
+
+fn delete(dir: &Path, name: &str) -> Result<()> {
+    let path = dir.join(name);
+    local(&path)?;
+    step()?;
+    fs::remove_file(&path).at(&path)?;
+    #[cfg(unix)]
+    sync::directory(dir).at(dir)?;
+    step()
+}
+
+impl Disk {
+    fn complete(&self) -> Result<()> {
+        if let Some(id) = self.catalog.broken.first() {
+            return Err(Error::Corrupt(id.clone()));
+        }
+        for p in &self.catalog.points {
+            if p.files
+                .values()
+                .any(|h| !self.catalog.packs.contains_key(h))
+            {
+                return Err(Error::Corrupt(p.id.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl History {
+    /// 今の時刻と地域のずれで時点を間引く。親の参照は残す。
+    pub fn prune(&self, offset: i32) -> Result<usize> {
+        let _lock = self.lock()?;
+        let d = self.load(true)?;
+        d.writable()?;
+        d.complete()?;
+        if d.damaged_labels {
+            return Err(Error::Corrupt("labels".into()));
+        }
+        let ids = discard(
+            &d.catalog.points,
+            &d.labels.points,
+            (self.0.options.now)(),
+            offset,
+        );
+        for id in &ids {
+            delete(&self.0.dir, &format!("{id}.point"))?;
+        }
+        self.load(true)?.index(&self.0.dir)?;
+        Ok(ids.len())
+    }
+
+    /// 半数以上が不要な束を詰め直し、消した束の数を返す。
+    pub fn compact(&self) -> Result<usize> {
+        let _lock = self.lock()?;
+        let mut d = self.load(true)?;
+        d.writable()?;
+        d.complete()?;
+        let dir = &self.0.dir;
+        let used: BTreeSet<_> = d
+            .catalog
+            .points
+            .iter()
+            .flat_map(|p| p.files.values().cloned())
+            .collect();
+        let mut count = 0;
+        let mut packs = BTreeSet::new();
+        for e in fs::read_dir(dir).at(dir)? {
+            let e = e.at(dir)?;
+            if let Ok(name) = e.file_name().into_string()
+                && let Some(id) = name.strip_suffix(".pack")
+                && serial(id).is_some()
+            {
+                packs.insert(id.to_owned());
+            }
+        }
+        for id in packs {
+            let name = format!("{id}.pack");
+            let mut files = pack(&dir.join(&name))?;
+            let total = files.len();
+            files.retain(|h, _| used.contains(h) && d.catalog.packs.get(h) == Some(&id));
+            if files.len() > total / 2 {
+                continue;
+            }
+            if !files.is_empty() {
+                let next = d.next()?;
+                d.add(dir, format!("{next}.pack"), "pack", &files)?;
+            }
+            delete(dir, &name)?;
+            count += 1;
+        }
+        self.load(true)?.index(dir)?;
+        Ok(count)
+    }
+
+    /// 残る全時点を調べ、使用中の大きなファイル名を集める。
+    pub fn used_blobs(
+        &self,
+        mut references: impl FnMut(&Files) -> Result<BTreeSet<String>>,
+    ) -> Result<BTreeSet<String>> {
+        let mut d = Disk::scan(&self.0.dir, true)?;
+        d.complete()?;
+        let mut names = BTreeSet::new();
+        for i in 0..d.catalog.points.len() {
+            let id = d.catalog.points[i].id.clone();
+            names.extend(references(&d.get(&self.0.dir, &id, None)?)?);
+        }
+        Ok(names)
+    }
+}

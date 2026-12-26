@@ -15,7 +15,7 @@ fn watch(s: &mut Store, n: usize) {
     inject(n);
     s.on_step(check_step);
 }
-fn inject(n: usize) {
+pub(super) fn inject(n: usize) {
     COUNT.set(0);
     FAIL.set(n);
 }
