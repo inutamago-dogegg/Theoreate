@@ -113,11 +113,13 @@ $own = @($Command | Select-Object -Skip 1)
 $name = [IO.Path]::GetFileNameWithoutExtension($Command[0])
 if ($Kind -eq 'build' -and $name -eq 'cargo') {
     for ($i = 0; $i -lt $own.Count -and $own[$i] -ne '--'; $i++) {
-        $jobs = $null
-        if ($own[$i] -match '^(-j|--jobs)$') { $jobs = $own[$i + 1] }
-        elseif ($own[$i] -match '^(?:-j|--jobs=)=?(.+)$') { $jobs = $Matches[1] }
-        if ($null -ne $jobs -and ($jobs -notmatch '^\d+$' -or [int]$jobs -gt 4 -or [int]$jobs -lt 1)) {
-            Stop-Refused '-j は 1 から 4 までです。省けば 4 になります'
+        if ($own[$i] -match '^(-j|--jobs)$') { $i++; $head = ''; $jobs = $own[$i] }
+        elseif ($own[$i] -match '^(-j=?|--jobs=)(.+)$') { $head = $Matches[1]; $jobs = $Matches[2] }
+        else { continue }
+        if ($jobs -notmatch '^\d{1,4}$' -or [int]$jobs -lt 1) { Stop-Refused '-j は 1 から 3 までです。省けば 3 になります' }
+        if ([int]$jobs -gt 3) {
+            Write-Line "[queue] -j $jobs を 3 に下げました(本人がPCを使えるように、上限は 3)"
+            $own[$i] = $head + '3'
         }
     }
 }
@@ -192,12 +194,13 @@ public sealed class QueueJob : IDisposable {
         return DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), out copy, 0, true, 2) ? copy : IntPtr.Zero;
     }
     // 止めたまま作り、組に入れてから動かす。このプロセスが消えると、組の子孫も OS が終わらせる。
-    public QueueJob(string app, string line, string dir, bool low) {
+    public QueueJob(string app, string line, string dir) {
         job = CreateJobObject(IntPtr.Zero, null);
         if (job == IntPtr.Zero) throw Last();
         var l = new Limits();
-        l.flags = 0x2000u | (low ? 0x20u : 0u);
-        l.priority = 0x4000;
+        // 呼び出した側が低い優先度でも、普通の優先度で動かす。低いと、本人のアプリやCodexに負けて進まない。
+        l.flags = 0x2000u | 0x20u;
+        l.priority = 0x20;
         if (!SetInformationJobObject(job, 9, ref l, Marshal.SizeOf(typeof(Limits)))) throw Last();
         var s = new Startup();
         s.cb = Marshal.SizeOf(typeof(Startup));
@@ -282,8 +285,8 @@ try {
     $env:PCQUEUE_INSIDE = $me.id
     # link.exe が使う mspdbsrv を回ごとに分ける。共有すると、片方の終わりがもう片方を壊す。
     $env:_MSPDBSRV_ENDPOINT_ = $me.id
-    if ($Kind -eq 'build') { $env:CARGO_BUILD_JOBS = '4' }
-    $job = New-Object QueueJob $app, $run, $me.folder, ($Kind -eq 'build')
+    if ($Kind -eq 'build') { $env:CARGO_BUILD_JOBS = '3' }
+    $job = New-Object QueueJob $app, $run, $me.folder
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         if ($job.Wait(500)) { $code = $job.Code; break }
