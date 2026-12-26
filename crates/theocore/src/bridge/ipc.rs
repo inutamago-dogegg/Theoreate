@@ -1,12 +1,8 @@
 use super::*;
 use std::{
-    io::{self, Read, Write},
+    io,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -47,26 +43,16 @@ fn canonical(path: &Path) -> Result<PathBuf> {
     }
     Ok(p)
 }
-fn transfer(
-    mut bytes: &mut [u8],
-    end: Instant,
-    mut f: impl FnMut(&mut [u8]) -> io::Result<usize>,
-) -> Result<()> {
+fn transfer(s: &mut os::Stream, mut bytes: &mut [u8], end: Instant, write: bool) -> Result<()> {
     while !bytes.is_empty() {
         if Instant::now() >= end {
             return Err(Error::Timeout);
         }
-        match f(bytes) {
-            Ok(0) => return Err(Error::Disconnected),
-            Ok(n) => bytes = &mut bytes[n..],
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || cfg!(windows) && e.raw_os_error() == Some(232) =>
-            {
-                thread::sleep(POLL)
-            }
-            Err(_) => return Err(Error::Disconnected),
+        let n = os::transfer(s, bytes, end, write)?;
+        if n == 0 {
+            return Err(Error::Disconnected);
         }
+        bytes = &mut bytes[n..];
     }
     Ok(())
 }
@@ -76,53 +62,110 @@ fn send(s: &mut os::Stream, v: &impl Serialize) -> Result<()> {
         return Err(Error::invalid("length"));
     }
     let end = Instant::now() + WAIT;
-    transfer(&mut (data.len() as u32).to_le_bytes(), end, |b| s.write(b))?;
-    transfer(&mut data, end, |b| s.write(b))
+    transfer(s, &mut (data.len() as u32).to_le_bytes(), end, true)?;
+    transfer(s, &mut data, end, true)
 }
-fn receive<V: serde::de::DeserializeOwned>(s: &mut os::Stream) -> Result<V> {
-    let end = Instant::now() + WAIT;
+fn receive<V: serde::de::DeserializeOwned>(s: &mut os::Stream, wait: Duration) -> Result<V> {
+    let end = Instant::now()
+        .checked_add(wait)
+        .ok_or(Error::invalid("timeout"))?;
     let mut size = [0; 4];
-    transfer(&mut size, end, |b| os::read(s, b))?;
+    transfer(s, &mut size, end, false)?;
     let n = u32::from_le_bytes(size) as usize;
     if n > LIMIT {
         return Err(Error::invalid("length"));
     }
     let mut data = vec![0; n];
-    transfer(&mut data, end, |b| os::read(s, b))?;
+    transfer(s, &mut data, end.min(Instant::now() + WAIT), false)?;
     serde_json::from_slice(&data).map_err(|_| Error::invalid("json"))
 }
 type Active = Arc<Mutex<Option<String>>>;
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+fn timeout<T: Tool>(r: &Request) -> Duration {
+    let ops = T::operations();
+    let duration = |c: &Call| {
+        ops.iter()
+            .find(|o| o.name == c.name)
+            .and_then(|o| o.timeout)
+            .unwrap_or(WAIT)
+    };
+    match r {
+        Request::Read { call } => duration(call),
+        Request::Change { calls, .. } => calls.iter().map(duration).max().unwrap_or(WAIT),
+        Request::Status { .. } => WAIT,
+    }
+}
 struct Job {
+    start: Arc<Mutex<Option<mpsc::Sender<Duration>>>>,
     request: Request,
     reply: mpsc::Sender<Result<Value>>,
     until: Instant,
 }
-fn serve(s: &mut os::Stream, tx: mpsc::SyncSender<Job>, active: Active) -> Result<Value> {
-    let request = receive(s)?;
+fn serve(
+    s: &mut os::Stream,
+    tx: mpsc::SyncSender<Job>,
+    active: Active,
+    wake: Wake,
+) -> Result<Value> {
+    let request = receive(s, WAIT)?;
     if let Request::Status { request: id } = &request
         && active.lock().unwrap().as_ref() == Some(id)
     {
         return Ok(json!({"status":"running"}));
     }
+    let expired = match &request {
+        Request::Change { request, .. } => Error::Pending {
+            request: request.clone(),
+        },
+        _ => Error::Timeout,
+    };
+    let (tx_start, ready) = mpsc::channel();
+    let start = Arc::new(Mutex::new(Some(tx_start)));
+    let until = Instant::now() + WAIT;
     let (reply, rx) = mpsc::channel();
     tx.try_send(Job {
         request,
         reply,
-        until: Instant::now() + WAIT,
+        start: start.clone(),
+        until,
     })
     .map_err(|_| Error::Busy)?;
-    rx.recv_timeout(WAIT).map_err(|_| Error::Timeout)?
+    wake();
+    // 期限と開始が重なったら、送信権を先に取った側の判定を使う。
+    let wait = match ready.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(wait) => wait,
+        Err(_) => {
+            if start.lock().unwrap().take().is_some() {
+                return Err(Error::Timeout);
+            }
+            ready.recv().map_err(|_| Error::Timeout)?
+        }
+    };
+    rx.recv_timeout(wait).map_err(|e| match e {
+        mpsc::RecvTimeoutError::Timeout => expired,
+        mpsc::RecvTimeoutError::Disconnected => Error::Disconnected,
+    })?
 }
 /// 作品を開く間だけ保持する窓口。編集状態を閉じてから破棄する。
 pub struct Owner {
     rx: mpsc::Receiver<Job>,
     active: Active,
-    stop: Arc<AtomicBool>,
+    stop: Arc<os::Stop>,
     listener: Option<thread::JoinHandle<os::Listener>>,
 }
 impl Owner {
     /// 所有者がいれば指定時間まで待つ。取得するまで作品を開かない。
     pub fn acquire(work: &Path, wait: Duration) -> Result<Self> {
+        Self::acquire_with_wake(work, wait, || {})
+    }
+    /// 依頼を入れるたび通信スレッドから通知する。通知は画面を起こしてすぐ戻ること。
+    pub fn acquire_with_wake(
+        work: &Path,
+        wait: Duration,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let wake: Wake = Arc::new(wake);
         let name = key(&canonical(work)?)?;
         let start = Instant::now();
         let mut socket = loop {
@@ -133,36 +176,32 @@ impl Owner {
         };
         let (tx, rx) = mpsc::sync_channel(32);
         let active = Active::default();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(os::Stop::new()?);
         let flag = stop.clone();
         let current = active.clone();
         let listener = thread::Builder::new()
             .spawn(move || {
                 let mut workers = Vec::<thread::JoinHandle<()>>::new();
-                while !flag.load(Ordering::Acquire) {
+                while let Some(mut stream) = socket.accept(&flag) {
                     workers.retain(|w| !w.is_finished());
-                    if workers.len() < 32
-                        && let Some(mut stream) = socket.accept()
-                    {
-                        let sender = tx.clone();
-                        let running = current.clone();
-                        if let Ok(w) = thread::Builder::new().spawn(move || {
-                            let result = serve(&mut stream, sender, running);
-                            if let Err(e) = send(&mut stream, &result)
-                                && matches!(e, Error::Invalid { .. })
-                            {
-                                let _ = send(&mut stream, &Result::<Value>::Err(e));
-                            }
-                            // Windows では最後のハンドルを閉じる前に相手の読み取りを待つ。
-                            #[cfg(windows)]
-                            let _ = transfer(&mut [0], Instant::now() + WAIT, |b| {
-                                os::read(&mut stream, b)
-                            });
-                        }) {
-                            workers.push(w)
+                    if workers.len() >= 32 {
+                        continue;
+                    }
+                    let wake = wake.clone();
+                    let sender = tx.clone();
+                    let running = current.clone();
+                    if let Ok(w) = thread::Builder::new().spawn(move || {
+                        let result = serve(&mut stream, sender, running, wake);
+                        if let Err(e) = send(&mut stream, &result)
+                            && matches!(e, Error::Invalid { .. })
+                        {
+                            let _ = send(&mut stream, &Result::<Value>::Err(e));
                         }
-                    } else {
-                        thread::sleep(POLL)
+                        // Windows では最後のハンドルを閉じる前に相手の読み取りを待つ。
+                        #[cfg(windows)]
+                        let _ = transfer(&mut stream, &mut [0], Instant::now() + WAIT, false);
+                    }) {
+                        workers.push(w)
                     }
                 }
                 socket
@@ -188,7 +227,14 @@ impl Owner {
         let Ok(job) = self.rx.recv_timeout(wait) else {
             return false;
         };
-        if Instant::now() < job.until {
+        let wait = timeout::<T>(&job.request);
+        let started = job
+            .start
+            .lock()
+            .unwrap()
+            .take()
+            .is_some_and(|tx| Instant::now() < job.until && tx.send(wait).is_ok());
+        if started {
             let _ = job.reply.send(self.run(tool, &job.request));
         }
         true
@@ -196,7 +242,7 @@ impl Owner {
 }
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.signal();
         if let Some(handle) = self.listener.take() {
             let _ = handle.join();
         }
@@ -210,10 +256,20 @@ pub fn route<T: Tool>(work: &Path, r: &Request) -> Result<Value> {
     loop {
         match os::connect(&name) {
             Ok(mut stream) => {
+                let wait = timeout::<T>(r)
+                    .checked_add(WAIT * 2)
+                    .ok_or(Error::invalid("timeout"))?;
+                Instant::now()
+                    .checked_add(wait)
+                    .ok_or(Error::invalid("timeout"))?;
                 send(&mut stream, r)?;
-                let result = receive(&mut stream)?;
+                // 結果の通信が途切れた場合、変更が未開始とは断定できない。
+                let result = receive(&mut stream, wait).map_err(|e| match (r, e) {
+                    (Request::Change { .. }, Error::Timeout) => Error::Disconnected,
+                    (_, e) => e,
+                })?;
                 #[cfg(windows)]
-                let _ = stream.write_all(&[1]);
+                let _ = transfer(&mut stream, &mut [1], Instant::now() + WAIT, true);
                 return result;
             }
             Err(Error::Busy) => {}
@@ -253,14 +309,14 @@ mod tests {
             }
         };
         let mut stalled = connect();
-        stalled.write_all(&[2]).unwrap();
+        transfer(&mut stalled, &mut [2], Instant::now() + WAIT, true).unwrap();
         let mut cut = connect();
-        cut.write_all(&[5, 0, 0, 0, 1]).unwrap();
+        transfer(&mut cut, &mut [5, 0, 0, 0, 1], Instant::now() + WAIT, true).unwrap();
         drop(cut);
-        for bytes in [vec![1, 0, 0, 0, b'{'], vec![255; 4]] {
+        for mut bytes in [vec![1, 0, 0, 0, b'{'], vec![255; 4]] {
             let mut stream = connect();
-            stream.write_all(&bytes).unwrap();
-            let e: Result<Value> = receive(&mut stream).unwrap();
+            transfer(&mut stream, &mut bytes, Instant::now() + WAIT, true).unwrap();
+            let e: Result<Value> = receive(&mut stream, WAIT).unwrap();
             assert!(matches!(e, Err(Error::Invalid { .. })));
         }
         assert!(matches!(
