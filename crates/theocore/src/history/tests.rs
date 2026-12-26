@@ -1,6 +1,10 @@
-use super::super::failures::support::{Folder, L, data, open};
 use super::*;
+use crate::store::failures::support::{Folder, L, data, open};
+use crate::store::{RequestStatus, Store, Writer};
+#[cfg(feature = "fault")]
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 
 const DAY: u64 = 86_400_000;
 fn options(time: &Arc<AtomicU64>) -> Options {

@@ -1,15 +1,4 @@
-#[cfg(test)]
-pub(super) use super::failures::step;
 use super::*;
-#[cfg(not(test))]
-#[inline(always)]
-pub(super) fn step() -> Result<()> {
-    Ok(())
-}
-
-pub(super) fn json<T: serde::Serialize>(v: &T) -> String {
-    serde_json::to_string_pretty(v).expect("文字列の表") + "\n"
-}
 pub(super) fn component(n: &str) -> Result<()> {
     if n.is_empty()
         || n.ends_with(char::is_whitespace)
@@ -36,37 +25,11 @@ pub(super) fn unique<'a>(keys: impl Iterator<Item = &'a String>) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn local(p: &Path) -> Result<Option<fs::Metadata>> {
-    match p.symlink_metadata() {
-        Ok(m) if m.is_symlink() => Err(Error::Link(p.into())),
-        Ok(m) => Ok(Some(m)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).at(p),
-    }
-}
-pub(super) fn optional(p: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(p) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        r => r.at(p).map(Some),
-    }
-}
 fn remove(p: &Path) -> Result<()> {
     match fs::remove_file(p) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r.at(p),
     }
-}
-pub(super) fn ensure_dir(dir: &Path) -> Result<()> {
-    #[cfg(unix)]
-    if !dir.as_os_str().is_empty()
-        && !dir.try_exists().at(dir)?
-        && let Some(parent) = dir.parent()
-    {
-        ensure_dir(parent)?;
-        fs::create_dir_all(dir).at(dir)?;
-        return sync::directory(parent).at(parent);
-    }
-    fs::create_dir_all(dir).at(dir)
 }
 fn stage(tmp: &Path, data: &str) -> Result<()> {
     let mut file = File::create_new(tmp).at(tmp)?;

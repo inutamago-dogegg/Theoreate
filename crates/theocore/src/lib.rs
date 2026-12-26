@@ -1,13 +1,17 @@
 //! Theoシリーズの共通部品。約束は docs/Theocore-Build.md にある。
 #[cfg(feature = "bridge")]
 pub mod bridge;
+#[cfg(feature = "history")]
+pub mod history;
 #[cfg(any(feature = "store", feature = "works"))]
 mod name;
+#[cfg(any(feature = "store", feature = "history"))]
+mod shared;
+#[cfg(any(feature = "store", feature = "history"))]
+pub mod state;
 #[cfg(feature = "store")]
 pub mod store;
-#[cfg(feature = "history")]
-pub use store::history;
-#[cfg(all(unix, any(feature = "store", feature = "works")))]
+#[cfg(all(unix, any(feature = "history", feature = "store", feature = "works")))]
 mod sync;
 #[cfg(feature = "works")]
 pub mod works;

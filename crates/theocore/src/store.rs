@@ -13,22 +13,19 @@ mod transaction;
 pub use state::{BranchStatus, Confirmation, RequestStatus, stamp};
 use transaction::*;
 mod binary;
-pub use binary::replace_file;
 #[cfg(feature = "history")]
-#[path = "history.rs"]
-pub mod history;
+pub use crate::history;
+use crate::shared::{At, ensure_dir, json, local, optional};
+pub use crate::shared::{Error, Files, Result, replace_file};
+#[cfg(feature = "history")]
+mod history_link;
 mod writer;
 pub use writer::{Receipt, Writer};
 #[cfg(test)]
-mod failures;
+pub(crate) mod failures;
 
-/// 作品の相対名と本文。
-pub type Files = BTreeMap<String, String>;
 /// 変更する本文。None は削除。
 pub type Patch = BTreeMap<String, Option<String>>;
-/// 保存処理の結果。
-pub type Result<T> = std::result::Result<T, Error>;
-
 /// ツールが所有するファイルの規則。
 #[derive(Clone, Copy)]
 pub struct Layout {
@@ -37,85 +34,6 @@ pub struct Layout {
     pub head: &'static str,
     pub accepts: fn(&str) -> bool,
     pub ephemeral: fn(&str) -> bool,
-}
-
-/// 保存失敗の種類。入出力の失敗には元のエラーを保持する。
-#[derive(Debug)]
-pub enum Error {
-    RequestMismatch,
-    RequestTooLarge,
-    RequestExpired,
-    Stale {
-        current: String,
-        changed: Option<Vec<String>>,
-    },
-    Changed(String),
-    Invalid(String),
-    Unknown(String),
-    Link(PathBuf),
-    Busy(PathBuf, io::Error),
-    Missing(PathBuf, io::Error),
-    Corrupt(String),
-    Newer(String),
-    Full(PathBuf, io::Error),
-    Denied(PathBuf, io::Error),
-    Io(PathBuf, io::Error),
-    Stopped,
-}
-impl Error {
-    /// 入出力の失敗なら元のエラーをそのまま取り出す。
-    pub fn into_io_error(self) -> Option<io::Error> {
-        match self {
-            Self::Busy(_, e)
-            | Self::Missing(_, e)
-            | Self::Full(_, e)
-            | Self::Denied(_, e)
-            | Self::Io(_, e) => Some(e),
-            _ => None,
-        }
-    }
-}
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Busy(_, e)
-            | Self::Missing(_, e)
-            | Self::Full(_, e)
-            | Self::Denied(_, e)
-            | Self::Io(_, e) => Some(e),
-            _ => None,
-        }
-    }
-}
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Busy(p, _) => write!(f, "Busy({})", p.display()),
-            Self::Missing(p, _) => write!(f, "Missing({})", p.display()),
-            Self::Full(p, _) => write!(f, "Full({})", p.display()),
-            Self::Denied(p, _) => write!(f, "Denied({})", p.display()),
-            Self::Io(p, _) => write!(f, "Io({})", p.display()),
-            _ => write!(f, "{self:?}"),
-        }
-    }
-}
-trait At<T> {
-    fn at(self, p: &Path) -> Result<T>;
-}
-impl<T> At<T> for io::Result<T> {
-    fn at(self, p: &Path) -> Result<T> {
-        self.map_err(|e| {
-            let ctor = match e.kind() {
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Error::Full,
-                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-                    Error::Denied
-                }
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Error::Missing,
-                _ => Error::Io,
-            };
-            ctor(p.into(), e)
-        })
-    }
 }
 
 type Hook = Box<dyn FnMut(&Files) -> Result<()> + Send>;

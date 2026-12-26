@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::BranchStatus;
 use crate::store::failures::inject;
 use std::{
     io::{BufRead, BufReader},
@@ -79,11 +80,7 @@ fn crash_each_step() {
         for n in 1.. {
             let dir = prepare(action);
             let mut c = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "store::history::tests::fault::child",
-                    "--nocapture",
-                ])
+                .args(["--exact", "history::tests::fault::child", "--nocapture"])
                 .env("THEO_HISTORY_CHILD", &*dir)
                 .env("THEO_STORE_CHILD", &*dir)
                 .env("THEO_STORE_ACTION", action)

@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 #[path = "../../tests/store_support/mod.rs"]
-pub(super) mod support;
+pub(crate) mod support;
 use support::*;
 thread_local! {
 static COUNT:Cell<usize>=const{Cell::new(0)};
@@ -15,11 +15,11 @@ fn watch(s: &mut Store, n: usize) {
     inject(n);
     s.on_step(check_step);
 }
-pub(super) fn inject(n: usize) {
+pub(crate) fn inject(n: usize) {
     COUNT.set(0);
     FAIL.set(n);
 }
-pub(super) fn step() -> Result<()> {
+pub(crate) fn step() -> Result<()> {
     check_step(COUNT.get() + 1).at(Path::new("stage"))
 }
 fn check_step(n: usize) -> io::Result<()> {

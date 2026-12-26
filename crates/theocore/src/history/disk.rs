@@ -115,7 +115,10 @@ pub(super) struct Disk {
 
 impl Disk {
     pub fn scan(dir: &Path, fresh: bool) -> Result<Self> {
-        local(dir.parent().unwrap())?;
+        local(
+            dir.parent()
+                .ok_or_else(|| Error::Invalid(dir.display().to_string()))?,
+        )?;
         local(dir)?;
         let mut d = Self::default();
         let mut inventory = BTreeMap::new();
@@ -163,6 +166,7 @@ impl Disk {
         }
         if let Ok(c) = &cached {
             d.catalog.intent = c.intent.clone();
+            d.catalog.last = d.catalog.last.max(c.last);
         }
         if !fresh
             && let Ok(c) = cached
@@ -173,6 +177,7 @@ impl Disk {
             && c.packs.values().all(|id| serial(id).is_some())
         {
             d.catalog = c;
+            d.catalog.points.sort_by(chronological);
             return Ok(d);
         }
         d.rebuilt = true;
@@ -204,7 +209,7 @@ impl Disk {
                 d.warning = Some(e);
             }
         }
-        d.catalog.points.sort_by(|a, b| order(&a.id, &b.id));
+        d.catalog.points.sort_by(chronological);
         d.catalog.inventory = inventory;
         Ok(d)
     }
@@ -278,6 +283,9 @@ impl Disk {
         if !self.catalog.inventory.contains_key(&format!("{id}.point")) {
             return Err(Error::Unknown(id.into()));
         }
+        self.write_label(dir, id, name)
+    }
+    pub(super) fn write_label(&mut self, dir: &Path, id: &str, name: Option<String>) -> Result<()> {
         if self.damaged_labels && local(&dir.join("labels.old"))?.is_none() {
             return Err(Error::Corrupt("labels".into()));
         }

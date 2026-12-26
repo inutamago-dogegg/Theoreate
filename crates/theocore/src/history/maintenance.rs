@@ -3,11 +3,13 @@ use super::*;
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
 
-/// 番号順の時点から間引く番号を選ぶ。地域のずれは UTC からの分数。
+/// 時点から間引く番号を選ぶ。地域のずれは UTC からの分数。
 pub fn discard(points: &[Point], labels: &Files, now: u64, offset: i32) -> BTreeSet<String> {
+    let mut sorted: Vec<_> = points.iter().collect();
+    sorted.sort_by(|a, b| chronological(a, b));
     let mut protected = BTreeSet::new();
     let mut heads = BTreeMap::new();
-    for p in points {
+    for &p in &sorted {
         heads.insert(&p.branch, &p.id);
         if p.id == p.branch || p.reason == Reason::Branch {
             protected.insert(&p.id);
@@ -17,7 +19,7 @@ pub fn discard(points: &[Point], labels: &Files, now: u64, offset: i32) -> BTree
     protected.extend(heads.into_values());
     let mut buckets = BTreeMap::new();
     let mut remove = BTreeSet::new();
-    for p in points {
+    for p in sorted {
         let age = now.saturating_sub(p.time);
         if age < DAY || protected.contains(&p.id) || labels.contains_key(&p.id) {
             continue;
@@ -30,13 +32,7 @@ pub fn discard(points: &[Point], labels: &Files, now: u64, offset: i32) -> BTree
         let width = if age < 7 * DAY { HOUR } else { DAY };
         let local = i128::from(p.time) + i128::from(offset) * 60_000;
         let key = (&p.branch, width, local.div_euclid(i128::from(width)));
-        let newest = buckets.entry(key).or_insert(p);
-        if newest.id != p.id {
-            let older = if newest.time <= p.time {
-                std::mem::replace(newest, p)
-            } else {
-                p
-            };
+        if let Some(older) = buckets.insert(key, p) {
             remove.insert(older.id.clone());
         }
     }
