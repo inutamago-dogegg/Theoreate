@@ -1,0 +1,195 @@
+//! 空の試験フォルダ専用。--grid で表、指定なしで文章を扱う。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use theocore::bridge::*;
+
+#[derive(Serialize, Deserialize)]
+struct State {
+    revision: u64,
+    data: Value,
+    journal: Journal,
+}
+struct Mock<const GRID: bool> {
+    dir: PathBuf,
+    state: State,
+}
+fn failed(_: impl std::fmt::Display) -> Error {
+    Error::Tool {
+        code: "storage".into(),
+        message: "試験用の作品を読み書きできません".into(),
+    }
+}
+fn flag(name: &str) -> bool {
+    std::env::args().any(|s| s == name)
+}
+impl<const GRID: bool> Tool for Mock<GRID> {
+    type Draft = Value;
+    fn operations() -> Vec<Operation> {
+        vec![
+            Operation {
+                name: "read_word".into(),
+                description: "作品と版を読む".into(),
+                input: json!({"type":"object","properties":{}}),
+                kind: Kind::Read,
+                undoable: false,
+                destructive: false,
+            },
+            Operation {
+                name: "edit".into(),
+                description: if GRID {
+                    "表の左上の数を変える"
+                } else {
+                    "文章を追記する"
+                }
+                .into(),
+                input: json!({"type":"object","properties":{"value":{"type":if GRID{"integer"}else{"string"}}},"required":["value"]}),
+                kind: Kind::Change,
+                undoable: true,
+                destructive: false,
+            },
+        ]
+    }
+    fn open(dir: &Path) -> Result<Self> {
+        let state = match fs::read(dir.join("bridge-mock.json")) {
+            Ok(data) => serde_json::from_slice(&data).map_err(failed)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State {
+                revision: 0,
+                data: if GRID {
+                    json!([[0, 0], [0, 0]])
+                } else {
+                    json!({"text":""})
+                },
+                journal: Journal::default(),
+            },
+            Err(e) => return Err(failed(e)),
+        };
+        Ok(Self {
+            dir: dir.to_owned(),
+            state,
+        })
+    }
+    fn policy(&self, _: &Request) -> Result<Mode> {
+        if flag("--deny") {
+            return Err(Error::Denied);
+        }
+        Ok(if flag("--diff") {
+            Mode::Diff
+        } else {
+            Mode::Auto
+        })
+    }
+    fn journal(&self) -> &Journal {
+        &self.state.journal
+    }
+    fn read(&self, _: &Call) -> Result<Value> {
+        Ok(
+            json!({"base":self.state.revision.to_string(),"data":self.state.data,"pid":std::process::id()}),
+        )
+    }
+    fn check(&self, base: &str) -> Result<()> {
+        let current = self.state.revision.to_string();
+        if current != base {
+            return Err(Error::Stale {
+                current,
+                changed: vec![if GRID { "cell" } else { "text" }.into()],
+            });
+        }
+        Ok(())
+    }
+    fn draft(&self) -> Result<Value> {
+        Ok(self.state.data.clone())
+    }
+    fn stage(&self, d: &mut Value, c: &Call) -> Result<()> {
+        let bad = || Error::Invalid {
+            field: "value".into(),
+        };
+        if GRID {
+            d[0][0] = json!(c.input["value"].as_i64().ok_or_else(bad)?)
+        } else {
+            d["text"] = json!(format!(
+                "{}{}",
+                d["text"].as_str().ok_or_else(bad)?,
+                c.input["value"].as_str().ok_or_else(bad)?
+            ))
+        }
+        Ok(())
+    }
+    fn preview(&self, d: &Value, m: Mode) -> Result<Value> {
+        if m == Mode::Alternative {
+            return Err(Error::Unsupported);
+        }
+        Ok(
+            json!({"before":self.state.data,"after":d,"mode":m,"base":(self.state.revision+u64::from(m!=Mode::Diff)).to_string()}),
+        )
+    }
+    fn commit(&mut self, d: Value, m: Mode, journal: Journal) -> Result<()> {
+        if flag("--slow") {
+            std::thread::sleep(Duration::from_millis(600))
+        }
+        let next = State {
+            revision: self.state.revision + u64::from(m != Mode::Diff),
+            data: if m == Mode::Diff {
+                self.state.data.clone()
+            } else {
+                d
+            },
+            journal,
+        };
+        let tmp = self.dir.join(format!("bridge-{}.tmp", std::process::id()));
+        let file = fs::File::create_new(&tmp).map_err(failed)?;
+        serde_json::to_writer(&file, &next).map_err(failed)?;
+        file.sync_all().map_err(failed)?;
+        drop(file);
+        if flag("--before") {
+            std::process::exit(81)
+        }
+        fs::rename(tmp, self.dir.join("bridge-mock.json")).map_err(failed)?;
+        if flag("--after") {
+            std::process::exit(82)
+        }
+        self.state = next;
+        Ok(())
+    }
+}
+fn run<T: Tool>() -> Result<()> {
+    let args: Vec<_> = std::env::args()
+        .skip(1)
+        .filter(|a| {
+            !matches!(
+                a.as_str(),
+                "--grid" | "--diff" | "--deny" | "--before" | "--after" | "--slow"
+            )
+        })
+        .collect();
+    if let Some(code) = cli::<T>(&args) {
+        std::process::exit(code)
+    }
+    if let [cmd, dir] = args.as_slice()
+        && cmd == "serve"
+    {
+        let path = Path::new(dir);
+        let owner = Owner::acquire(path, Duration::from_secs(5))?;
+        let mut tool = T::open(path)?;
+        println!("ready");
+        for _ in 0..600 {
+            owner.poll(&mut tool, Duration::from_millis(100));
+        }
+        return Ok(());
+    }
+    Err(Error::Invalid {
+        field: "command".into(),
+    })
+}
+fn main() -> Result<()> {
+    if flag("--grid") {
+        run::<Mock<true>>()
+    } else {
+        run::<Mock<false>>()
+    }
+}
