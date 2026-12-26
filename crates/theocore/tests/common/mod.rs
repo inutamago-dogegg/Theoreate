@@ -15,14 +15,7 @@ pub(crate) struct Origin {
 }
 pub(crate) fn metadata(path: &Path) -> io::Result<fs::Metadata> {
     let m = path.symlink_metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if m.file_attributes() & 0x400 != 0 {
-            return Err(ErrorKind::Unsupported.into());
-        }
-    }
-    if !m.is_dir() && !m.is_file() {
+    if m.is_symlink() || (!m.is_dir() && !m.is_file()) {
         return Err(ErrorKind::Unsupported.into());
     }
     Ok(m)

@@ -205,10 +205,21 @@ fn links() {
     f.insert("cards/link/x".into(), "bad".into());
     assert!(matches!(s.save(f), Err(Error::Link(_))));
     assert!(matches!(
-        replace_file(&link.join("x"), None, b"x"),
+        s.put_blob("cards/link", &b"x"[..], "bin"),
         Err(Error::Link(_))
     ));
     assert!(!outside.join("x").exists());
+    assert!(matches!(
+        replace_file(&link, None, b"x"),
+        Err(Error::Link(_))
+    ));
+    replace_file(&link.join("x"), None, b"x").unwrap();
+    let root = link.join("work");
+    Store::create(&root, L, data(false)).unwrap();
+    let mut work = open(&root).unwrap();
+    work.save(data(true)).unwrap();
+    work.put_blob("bin", &b"x"[..], "bin").unwrap();
+    assert_eq!(open(&outside.join("work")).unwrap().raw(), &data(true));
     #[cfg(windows)]
     fs::remove_dir(link).unwrap();
 }
@@ -311,4 +322,30 @@ fn dangling_link() {
     fs::write(&log, r#"{"cards/1":null,"cards/9":"a"}"#).unwrap();
     assert!(matches!(open(&p), Err(Error::Link(_))));
     assert!(p.join("cards/1").exists() && log.exists());
+}
+
+#[cfg(feature = "fault")]
+#[test]
+fn fault_resets_and_preserves_os_error() {
+    use std::error::Error as _;
+    let p = Folder::new();
+    let mut s = Store::create(&p, L, data(false)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    s.on_step(move |n| {
+        tx.send(n).unwrap();
+        if n == 3 {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        Ok(())
+    });
+    for after in [true, false] {
+        let err = s.save(data(after)).unwrap_err();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(err.to_string().contains("commit.json"));
+        assert!(err.source().unwrap().is::<io::Error>());
+        let cause = err.into_io_error().unwrap();
+        assert_eq!(cause.raw_os_error(), Some(5));
+        assert_eq!(cause.kind(), io::Error::from_raw_os_error(5).kind());
+        assert_eq!(open(&p).unwrap().raw(), &data(after));
+    }
 }

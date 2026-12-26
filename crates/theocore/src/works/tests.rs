@@ -219,8 +219,8 @@ fn refuses_links() {
         );
     }
     assert_eq!(
-        duplicate(&src, &dest, |_| false),
-        Err(ErrorKind::Unsupported)
+        duplicate(&src, &dest, |_| false).unwrap_err().kind(),
+        ErrorKind::Unsupported
     );
     assert!(!dest.exists());
 }
@@ -232,19 +232,19 @@ fn pending_failed_and_missing_receipt() {
     let (tx, rx) = mpsc::channel();
     let job = MoveJob::with(p.clone(), move |_| {
         rx.recv().unwrap();
-        Err(MoveIssue::Denied)
+        Err(MoveIssue::Denied(io::Error::from_raw_os_error(5)))
     });
     assert!(job.poll().is_none());
     assert!(job.wait(Duration::from_millis(1)).is_none());
     tx.send(()).unwrap();
     assert!(matches!(
         job.wait(Duration::from_secs(5)),
-        Some(Err(MoveIssue::Denied))
+        Some(Err(MoveIssue::Denied(e))) if e.raw_os_error() == Some(5)
     ));
     assert!(p.exists());
     let job = MoveJob::with(p, |p| {
         fs::rename(p, p.with_extension("mock"))?;
-        Err(MoveIssue::Other)
+        Err(io::Error::from(ErrorKind::Other).into())
     });
     assert!(matches!(job.wait(Duration::from_secs(5)), Some(Ok(None))));
 }
@@ -262,7 +262,10 @@ fn real_roundtrip() {
         .unwrap();
     assert!(!p.exists());
     fs::write(&p, "occupied").unwrap();
-    assert_eq!(ticket.restore(&["marker"]), Err(MoveIssue::Occupied));
+    assert!(matches!(
+        ticket.restore(&["marker"]),
+        Err(MoveIssue::Occupied)
+    ));
     fs::remove_file(&p).unwrap();
     ticket.restore(&["marker"]).unwrap();
     assert_eq!(fs::read(p.join("marker")).unwrap(), b"ok");

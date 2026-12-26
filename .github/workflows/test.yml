@@ -33,3 +33,4 @@ jobs:
       - run: cargo check -p theocore --no-default-features --features store --locked
       - run: cargo check -p theocore --no-default-features --features works --locked
       - run: cargo test --workspace --all-features --locked
+      - run: cargo test -p theocore --features store,works --locked

@@ -11,19 +11,11 @@ pub(super) fn json<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string_pretty(v).expect("文字列の表") + "\n"
 }
 pub(super) fn component(n: &str) -> Result<()> {
-    let stem = n.split('.').next().unwrap().trim_end().to_ascii_uppercase();
     if n.is_empty()
-        || n.ends_with([' ', '.'])
-        || n.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
-        || n.chars().any(char::is_control)
-        || matches!(
-            stem.as_str(),
-            "CON" | "AUX" | "NUL" | "PRN" | "CONIN$" | "CONOUT$"
-        )
-        || ["COM", "LPT"].iter().any(|p| {
-            stem.strip_prefix(p)
-                .is_some_and(|s| s.chars().count() == 1 && "123456789¹²³".contains(s))
-        })
+        || n.ends_with(char::is_whitespace)
+        || n.ends_with('.')
+        || crate::name::invalid(n).is_some()
+        || crate::name::reserved(n)
     {
         return Err(Error::Invalid(n.into()));
     }
@@ -44,33 +36,13 @@ pub(super) fn unique<'a>(keys: impl Iterator<Item = &'a String>) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn linked(m: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if m.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    m.is_symlink()
-}
 pub(super) fn local(p: &Path) -> Result<Option<fs::Metadata>> {
     match p.symlink_metadata() {
-        Ok(m) if linked(&m) => Err(Error::Link(p.into())),
+        Ok(m) if m.is_symlink() => Err(Error::Link(p.into())),
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).at(p),
     }
-}
-pub(super) fn parents(p: &Path) -> Result<()> {
-    let mut path = PathBuf::new();
-    for c in p.components() {
-        path.push(c);
-        if matches!(c, std::path::Component::Normal(_)) {
-            local(&path)?;
-        }
-    }
-    Ok(())
 }
 pub(super) fn optional(p: &Path) -> Result<Option<String>> {
     match fs::read_to_string(p) {
@@ -129,7 +101,6 @@ impl Store {
         optional(&self.path(k)?)
     }
     pub(super) fn acquire(&self) -> Result<File> {
-        parents(&self.root)?;
         if !fs::metadata(&self.root).at(&self.root)?.is_dir() {
             return Err(Error::Missing(
                 self.root.clone(),
@@ -195,24 +166,45 @@ impl Store {
             remove(&tmp)?;
         }
         if let Some(p) = patch {
-            self.replay(&p, &tmp, &path)?;
+            Self::replay(&self.root, &p, &tmp, &path, || Ok(()))?;
         }
         Ok(file)
     }
-    pub(super) fn transaction(&self, p: &Patch, committed: &mut bool) -> Result<()> {
+    pub(super) fn transaction(&mut self, p: &Patch, committed: &mut bool) -> Result<()> {
         let tmp = self.root.join(self.internal("staging"));
         let log = self.root.join(self.internal("commit.json"));
+        #[cfg(any(test, feature = "fault"))]
+        let mut step = {
+            let mut n = 0;
+            let callback = &mut self.step;
+            let path = &log;
+            move || {
+                n += 1;
+                if let Some(f) = callback {
+                    f(n).at(path)?;
+                }
+                Ok(())
+            }
+        };
+        #[cfg(not(any(test, feature = "fault")))]
+        let step = || Ok(());
         step()?;
         stage(&tmp, &json(p))?;
         step()?;
         fs::rename(&tmp, &log).at(&log)?;
         *committed = true;
         step()?;
-        self.replay(p, &tmp, &log)
+        Self::replay(&self.root, p, &tmp, &log, step)
     }
-    fn replay(&self, p: &Patch, tmp: &Path, log: &Path) -> Result<()> {
+    fn replay(
+        root: &Path,
+        p: &Patch,
+        tmp: &Path,
+        log: &Path,
+        mut step: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         for (k, v) in p {
-            let dest = self.root.join(k);
+            let dest = root.join(k);
             if let Some(data) = v {
                 stage(tmp, data)?;
                 step()?;
@@ -247,7 +239,7 @@ impl Store {
         layout: Layout,
         check: impl FnOnce(&Files, Option<&[u8]>) -> Result<Vec<String>>,
     ) -> Result<PathBuf> {
-        let s = Self::empty(root, layout)?;
+        let mut s = Self::empty(root, layout)?;
         let _lock = s.lock()?;
         let prev = s
             .backup()?

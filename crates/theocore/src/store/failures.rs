@@ -5,18 +5,25 @@ use std::{
     process::{Command, Stdio},
 };
 #[path = "../../tests/store_support/mod.rs"]
-mod support;
+pub(super) mod support;
 use support::*;
 thread_local! {
 static COUNT:Cell<usize>=const{Cell::new(0)};
 static FAIL:Cell<usize>=const{Cell::new(0)};
+}
+fn watch(s: &mut Store, n: usize) {
+    inject(n);
+    s.on_step(check_step);
 }
 fn inject(n: usize) {
     COUNT.set(0);
     FAIL.set(n);
 }
 pub(super) fn step() -> Result<()> {
-    COUNT.set(COUNT.get() + 1);
+    check_step(COUNT.get() + 1).at(Path::new("stage"))
+}
+fn check_step(n: usize) -> io::Result<()> {
+    COUNT.set(n);
     if COUNT.get() == FAIL.get() {
         if std::env::var_os("THEO_STORE_CHILD").is_some() {
             println!("STOP {}", COUNT.get());
@@ -25,7 +32,7 @@ pub(super) fn step() -> Result<()> {
                 thread::park()
             }
         }
-        return Err(io::Error::from(io::ErrorKind::StorageFull)).at(Path::new("stage"));
+        return Err(io::ErrorKind::StorageFull.into());
     }
     Ok(())
 }
@@ -36,7 +43,10 @@ fn child() {
     };
     let p = Path::new(&p);
     let mut s = open(p).unwrap();
-    inject(std::env::var("THEO_STORE_STEP").unwrap().parse().unwrap());
+    watch(
+        &mut s,
+        std::env::var("THEO_STORE_STEP").unwrap().parse().unwrap(),
+    );
     match std::env::var("THEO_STORE_ACTION").unwrap().as_str() {
         "save" => s.save(data(true)).unwrap(),
         "extra" => s.save(extra()).unwrap(),
@@ -85,7 +95,7 @@ fn extended() {
         );
         let q = Folder::new();
         let mut s = Store::create(&q, L, data(false)).unwrap();
-        inject(n);
+        watch(&mut s, n);
         assert!(matches!(s.save(extra()), Err(Error::Full(..))));
         inject(0);
         s.save(extra()).unwrap();
@@ -116,7 +126,7 @@ fn retry() {
     for n in 1..=17 {
         let p = Folder::new();
         let mut s = Store::create(&p, L, data(false)).unwrap();
-        inject(n);
+        watch(&mut s, n);
         assert!(matches!(s.save(data(true)), Err(Error::Full(..))));
         inject(0);
         s.save(data(true)).unwrap();
@@ -133,7 +143,7 @@ fn counts() {
         if second {
             f.insert("second.json".into(), "{}".into());
         }
-        inject(0);
+        watch(&mut s, 0);
         s.save(f).unwrap();
         assert_eq!(COUNT.get(), if second { 19 } else { 17 });
     }
@@ -165,7 +175,7 @@ fn bytes() {
     let p = Folder::new();
     let mut s =
         Store::create(&p, L, Files::from([("project.json".into(), "前\n".into())])).unwrap();
-    inject(3);
+    watch(&mut s, 3);
     s.save(Files::from([("project.json".into(), "後".into())]))
         .unwrap_err();
     assert_eq!(

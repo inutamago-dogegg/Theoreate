@@ -1,4 +1,6 @@
 //! Theoシリーズの共通部品。約束は docs/Theocore-Build.md にある。
+#[cfg(any(feature = "store", feature = "works"))]
+mod name;
 #[cfg(feature = "store")]
 pub mod store;
 #[cfg(feature = "works")]

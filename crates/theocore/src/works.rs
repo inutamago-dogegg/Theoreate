@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 mod bin;
-pub use bin::{MoveIssue, MoveJob, Ticket};
+pub use bin::{MoveIssue, MoveJob, Outcome, Ticket};
 #[cfg(test)]
 mod tests;
 
@@ -27,10 +27,7 @@ pub fn check_name(name: &str) -> Result<(), NameIssue> {
     if name.trim().is_empty() {
         return Err(Empty);
     }
-    if let Some(c) = name
-        .chars()
-        .find(|c| c.is_control() || r#"\/:*?"<>|"#.contains(*c))
-    {
+    if let Some(c) = crate::name::invalid(name) {
         return Err(Invalid(c));
     }
     if name.ends_with('.') || name.ends_with(char::is_whitespace) {
@@ -39,20 +36,7 @@ pub fn check_name(name: &str) -> Result<(), NameIssue> {
     if name.len() > 240 {
         return Err(TooLong);
     }
-    let first = name
-        .split('.')
-        .next()
-        .unwrap()
-        .trim_end()
-        .to_ascii_uppercase();
-    if matches!(
-        first.as_str(),
-        "NUL" | "CON" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|p| {
-        first
-            .strip_prefix(p)
-            .is_some_and(|v| matches!(v, "¹" | "²" | "³") || matches!(v.parse::<u8>(), Ok(1..=9)))
-    }) {
+    if crate::name::reserved(name) {
         return Err(Reserved);
     }
     Ok(())
@@ -100,20 +84,16 @@ fn available(taken: &HashSet<String>, stem: &str) -> Option<String> {
     None
 }
 /// 名前の候補を探せない理由。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum UniqueIssue {
     Name(NameIssue),
-    Read(ErrorKind),
+    Read(io::Error),
     NoRoom,
 }
 /// 元の名前か、2から始まる最初の空き番号を返す。
 pub fn unique(parent: &Path, stem: &str) -> Result<String, UniqueIssue> {
     check_name(stem).map_err(UniqueIssue::Name)?;
-    available(
-        &names(parent).map_err(|e| UniqueIssue::Read(e.kind()))?,
-        stem,
-    )
-    .ok_or(UniqueIssue::NoRoom)
+    available(&names(parent).map_err(UniqueIssue::Read)?, stem).ok_or(UniqueIssue::NoRoom)
 }
 fn place(parent: &Path, allow_missing: bool, prefix: &str) -> Result<HashSet<String>, PlaceIssue> {
     use PlaceIssue::*;
@@ -161,7 +141,7 @@ pub fn inspect(parent: &Path, name: &str, allow_missing: bool, prefix: &str) -> 
     }
     result
 }
-/// 最近の作品。last は最終編集時刻。
+/// 最近の作品。last は最終編集時刻（初回登録時は登録時刻、Unix 時間のミリ秒）。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,
@@ -182,7 +162,7 @@ pub fn opened(recent: &mut Vec<Entry>, mut entry: Entry) {
     remove(recent, &entry.path);
     recent.insert(0, entry)
 }
-/// 保存後の作品名と編集時刻を反映する。
+/// 変更後の作品名と編集時刻を反映する。
 pub fn update(recent: &mut [Entry], path: &Path, name: String, last: u64) {
     if let Some(e) = recent.iter_mut().find(|e| e.path == path) {
         e.name = name;
@@ -203,45 +183,40 @@ pub fn relocate(recent: &mut Vec<Entry>, old: &Path, entry: Entry) {
 /// 設定を読み、破損時は退避先も返す。
 pub fn load_settings<T: Default + DeserializeOwned>(
     file: &Path,
-) -> Result<(T, Option<PathBuf>), ErrorKind> {
+) -> io::Result<(T, Option<PathBuf>)> {
     let data = match fs::read(file) {
         Ok(d) => d,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok((T::default(), None)),
-        Err(e) => return Err(e.kind()),
+        Err(e) => return Err(e),
     };
     if let Ok(v) = serde_json::from_slice(&data) {
         return Ok((v, None));
     }
     let backup = file.with_file_name(format!("settings.broken-{}.json", stamp()));
-    drop(fs::File::create_new(&backup).map_err(|e| e.kind())?);
+    drop(fs::File::create_new(&backup)?);
     if let Err(e) = fs::rename(file, &backup) {
         let _ = fs::remove_file(backup);
-        return Err(e.kind());
+        return Err(e);
     }
     Ok((T::default(), Some(backup)))
 }
 /// 同じフォルダで書き終えてから設定を入れ替える。
-pub fn save_settings<T: Serialize>(file: &Path, value: &T) -> Result<(), ErrorKind> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|_| ErrorKind::InvalidData)?;
+pub fn save_settings<T: Serialize>(file: &Path, value: &T) -> io::Result<()> {
+    let bytes =
+        serde_json::to_vec_pretty(value).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
     let tmp = file.with_file_name(format!(".settings-{}-{}.tmp", std::process::id(), stamp()));
-    let mut f = fs::File::create_new(&tmp).map_err(|e| e.kind())?;
+    let mut f = fs::File::create_new(&tmp)?;
     let written = f.write_all(&bytes).and_then(|()| f.sync_all());
     drop(f);
-    written.and_then(|()| fs::rename(&tmp, file)).map_err(|e| {
-        let _ = fs::remove_file(tmp);
-        e.kind()
-    })
+    written
+        .and_then(|()| fs::rename(&tmp, file))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(tmp);
+        })
 }
 fn checked(path: &Path) -> io::Result<fs::Metadata> {
     let m = path.symlink_metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if m.file_attributes() & 0x400 != 0 {
-            return Err(ErrorKind::Unsupported.into());
-        }
-    }
-    if !m.is_dir() && !m.is_file() {
+    if m.is_symlink() || (!m.is_dir() && !m.is_file()) {
         return Err(ErrorKind::Unsupported.into());
     }
     Ok(m)
@@ -262,9 +237,9 @@ fn copy_tree(from: &Path, to: &Path, skip: &dyn Fn(&Path) -> bool) -> io::Result
     Ok(())
 }
 /// 新規フォルダへ複製する。除外判定には元ファイルのパスを渡す。
-pub fn duplicate(from: &Path, to: &Path, skip: impl Fn(&Path) -> bool) -> Result<(), ErrorKind> {
-    if !checked(from).map_err(|e| e.kind())?.is_dir() {
-        return Err(ErrorKind::NotADirectory);
+pub fn duplicate(from: &Path, to: &Path, skip: impl Fn(&Path) -> bool) -> io::Result<()> {
+    if !checked(from)?.is_dir() {
+        return Err(ErrorKind::NotADirectory.into());
     }
     let parent = to.parent().ok_or(ErrorKind::InvalidInput)?;
     let base = if parent.as_os_str().is_empty() {
@@ -272,16 +247,11 @@ pub fn duplicate(from: &Path, to: &Path, skip: impl Fn(&Path) -> bool) -> Result
     } else {
         parent
     };
-    if base
-        .canonicalize()
-        .map_err(|e| e.kind())?
-        .starts_with(from.canonicalize().map_err(|e| e.kind())?)
-    {
-        return Err(ErrorKind::InvalidInput);
+    if base.canonicalize()?.starts_with(from.canonicalize()?) {
+        return Err(ErrorKind::InvalidInput.into());
     }
-    fs::create_dir(to).map_err(|e| e.kind())?;
-    copy_tree(from, to, &skip).map_err(|e| {
+    fs::create_dir(to)?;
+    copy_tree(from, to, &skip).inspect_err(|_| {
         let _ = fs::remove_dir_all(to);
-        e.kind()
     })
 }

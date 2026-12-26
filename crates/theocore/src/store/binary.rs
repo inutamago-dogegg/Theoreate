@@ -30,7 +30,7 @@ fn staged<T>(dir: &Path, write: impl FnOnce(&mut File) -> io::Result<T>) -> Resu
     }
 }
 fn verify(path: &Path, expected: Option<&[u8]>) -> Result<()> {
-    parents(path)?;
+    local(path)?;
     let bytes = match fs::read(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         r => Some(r.at(path)?),
@@ -49,16 +49,41 @@ pub fn replace_file(path: &Path, expected: Option<&[u8]>, new: &[u8]) -> Result<
     let (tmp, ()) = staged(dir, |f| f.write_all(new))?;
     verify(path, expected)?;
     if expected.is_none() {
-        match fs::hard_link(&tmp.0, path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(Error::Changed(path.display().to_string()));
-            }
-            r => r.at(path)?,
-        }
+        publish(&tmp.0, path, |src, dst| fs::hard_link(src, dst))?;
     } else {
         fs::rename(&tmp.0, path).at(path)?;
     }
     step()
+}
+fn publish(
+    tmp: &Path,
+    path: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
+    match link(tmp, path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            Err(Error::Changed(path.display().to_string()))
+        }
+        Err(_) => {
+            verify(path, None)?;
+            fs::rename(tmp, path).at(path)
+        }
+        Ok(()) => Ok(()),
+    }
+}
+#[test]
+fn without_hard_links() {
+    let folder = super::failures::support::Folder::new();
+    let tmp = folder.join("tmp");
+    let dest = folder.join("dest");
+    fs::write(&tmp, b"a").unwrap();
+    publish(&tmp, &dest, |_, _| Err(io::ErrorKind::Unsupported.into())).unwrap();
+    fs::write(&tmp, b"b").unwrap();
+    assert!(matches!(
+        publish(&tmp, &dest, |_, _| Err(io::ErrorKind::Unsupported.into())),
+        Err(Error::Changed(_))
+    ));
+    assert_eq!(fs::read(dest).unwrap(), b"a");
 }
 fn hash(reader: &mut impl Read, mut out: impl Write) -> io::Result<String> {
     let mut digest = Sha256::new();
@@ -108,7 +133,6 @@ impl Store {
         if !extension(ext) {
             return Err(Error::Invalid(ext.into()));
         }
-        parents(&self.root)?;
         let folder = self.blob_dir(dir)?;
         fs::create_dir_all(&folder).at(&folder)?;
         let (tmp, id) = staged(&folder, |f| hash(&mut reader, f))?;
@@ -127,6 +151,7 @@ impl Store {
         Ok(name)
     }
     /// 現在と控えで使われない直下の照合値名だけを消す。未確定なら見送る。
+    /// used には現在、取り消し・やり直し、履歴、未保存の内容が使う名前をすべて含める。
     pub fn sweep_blobs(
         &self,
         dir: &str,
@@ -155,7 +180,7 @@ impl Store {
             }
             let p = e.path();
             let m = p.symlink_metadata().at(&p)?;
-            if m.is_file() && !linked(&m) {
+            if m.is_file() && !m.is_symlink() {
                 fs::remove_file(&p).at(&p)?;
                 count += 1;
             }

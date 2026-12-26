@@ -38,15 +38,24 @@ pub(super) fn send(path: &Path) -> WinResult<Option<trash::TrashItem>> {
 }
 
 pub(super) fn cause(error: &windows::core::Error) -> MoveIssue {
+    let cause = io::Error::from_raw_os_error(error.code().0);
     match error.code() {
-        COPYENGINE_E_RECYCLE_SIZE_TOO_BIG => MoveIssue::TooBig,
+        COPYENGINE_E_RECYCLE_SIZE_TOO_BIG => MoveIssue::TooBig(cause),
         COPYENGINE_E_RECYCLE_FORCE_NUKE | COPYENGINE_E_RECYCLE_BIN_NOT_FOUND => {
-            MoveIssue::Unavailable
+            MoveIssue::Unavailable(cause)
         }
-        COPYENGINE_E_RECYCLE_PATH_TOO_LONG => MoveIssue::TooLong,
+        COPYENGINE_E_RECYCLE_PATH_TOO_LONG => MoveIssue::TooLong(cause),
         COPYENGINE_E_ACCESS_DENIED_SRC | windows::Win32::Foundation::E_ACCESSDENIED => {
-            MoveIssue::Denied
+            MoveIssue::Denied(cause)
         }
-        _ => MoveIssue::Other,
+        _ => MoveIssue::Other(cause),
     }
+}
+
+#[test]
+fn preserves_hresult() {
+    let code = windows::Win32::Foundation::E_ACCESSDENIED;
+    assert!(
+        matches!(cause(&windows::core::Error::from_hresult(code)), MoveIssue::Denied(e) if e.raw_os_error() == Some(code.0))
+    );
 }

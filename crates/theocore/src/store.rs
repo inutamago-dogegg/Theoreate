@@ -48,6 +48,43 @@ pub enum Error {
     Io(PathBuf, io::Error),
     Stopped,
 }
+impl Error {
+    /// 入出力の失敗なら元のエラーをそのまま取り出す。
+    pub fn into_io_error(self) -> Option<io::Error> {
+        match self {
+            Self::Busy(_, e)
+            | Self::Missing(_, e)
+            | Self::Full(_, e)
+            | Self::Denied(_, e)
+            | Self::Io(_, e) => Some(e),
+            _ => None,
+        }
+    }
+}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Busy(_, e)
+            | Self::Missing(_, e)
+            | Self::Full(_, e)
+            | Self::Denied(_, e)
+            | Self::Io(_, e) => Some(e),
+            _ => None,
+        }
+    }
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy(p, _) => write!(f, "Busy({})", p.display()),
+            Self::Missing(p, _) => write!(f, "Missing({})", p.display()),
+            Self::Full(p, _) => write!(f, "Full({})", p.display()),
+            Self::Denied(p, _) => write!(f, "Denied({})", p.display()),
+            Self::Io(p, _) => write!(f, "Io({})", p.display()),
+            _ => write!(f, "{self:?}"),
+        }
+    }
+}
 trait At<T> {
     fn at(self, p: &Path) -> Result<T>;
 }
@@ -76,6 +113,8 @@ pub struct Store {
     canonical: Files,
     pending: Option<(Patch, Files)>,
     hook: Option<Hook>,
+    #[cfg(any(test, feature = "fault"))]
+    step: Option<Box<dyn FnMut(usize) -> io::Result<()> + Send>>,
     warning: Option<Error>,
 }
 impl Store {
@@ -88,6 +127,8 @@ impl Store {
             canonical: Files::new(),
             pending: None,
             hook: None,
+            #[cfg(any(test, feature = "fault"))]
+            step: None,
             warning: None,
         };
         s.name(layout.head)?;
@@ -99,7 +140,6 @@ impl Store {
     /// 新しい作品の初回保存を行う。
     pub fn create(root: &Path, layout: Layout, initial: Files) -> Result<Self> {
         let mut s = Self::empty(root, layout)?;
-        parents(root)?;
         fs::create_dir_all(root).at(root)?;
         s.save(initial)?;
         Ok(s)
@@ -127,6 +167,11 @@ impl Store {
     /// 別の保存が割り込まないようロック中に前後の原文を渡す。再入は不可。
     pub fn on_commit(&mut self, f: impl FnMut(&Files, &Files) -> Result<()> + Send + 'static) {
         self.hook = Some(Box::new(f));
+    }
+    /// 保存ごとに1から数えた段階を通知する。3は確定直後。失敗時は保存を中断する。
+    #[cfg(any(test, feature = "fault"))]
+    pub fn on_step(&mut self, f: impl FnMut(usize) -> io::Result<()> + Send + 'static) {
+        self.step = Some(Box::new(f));
     }
     /// 保存とは別に履歴の失敗を受け取る。
     pub fn take_warning(&mut self) -> Option<Error> {
