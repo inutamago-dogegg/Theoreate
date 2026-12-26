@@ -29,11 +29,11 @@ impl Drop for Temp {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn edit(raw: &mut Files, i: usize) {
+fn edit(raw: &mut Files, mark: &str, i: usize) {
     for j in 0..3 {
         raw.insert(
             format!("cards/{}.md", (i * 3 + j) % 1000),
-            format!("編集 {i} {j} {}", "い".repeat(100)),
+            format!("編集 {mark} {i} {j} {}", "い".repeat(100)),
         );
     }
 }
@@ -76,7 +76,7 @@ fn thousand_cards() {
     h.open(&raw, None).unwrap();
     let mut auto = Vec::new();
     for i in 1..100 {
-        edit(&mut raw, i);
+        edit(&mut raw, "自動", i);
         timed(&mut auto, || h.auto(&raw)).unwrap();
     }
     show("自動の記録", auto);
@@ -84,7 +84,7 @@ fn thousand_cards() {
     let idle = History::new(&place, |_| false, every(600_000));
     idle.open(&raw, None).unwrap();
     for i in 0..20 {
-        edit(&mut raw, i);
+        edit(&mut raw, "間隔", i);
         timed(&mut skipped, || idle.auto(&raw)).unwrap();
     }
     show("間隔の中での自動の記録", skipped);
@@ -128,6 +128,12 @@ fn thousand_cards() {
         timed(&mut whole, || h.reader().unwrap().read(&p.id, None)).unwrap();
     }
     show("一枚を読む(一覧を開くのを含む)", card);
+    let mut reader = h.reader().unwrap();
+    let mut next = Vec::new();
+    for p in points.iter().skip(5).step_by(10) {
+        timed(&mut next, || reader.read(&p.id, Some(&names))).unwrap();
+    }
+    show("一覧を開いた後に一枚を読む", next);
     show("一時点の全部を読む", whole);
     let (mut prepare, mut done) = (Vec::new(), Vec::new());
     let mut text = None;
@@ -147,21 +153,22 @@ fn thousand_cards() {
     ] {
         let dir = Temp::new(name);
         let mut s = Store::create(&dir.0, LAYOUT, raw.clone()).unwrap();
-        if let Some(n) = interval {
-            s.history(every(n));
-            assert!(s.take_warning().is_none());
-        }
+        let history = interval.map(|n| s.history(every(n)).0);
+        assert!(s.take_warning().is_none());
         let w = Writer::start(s).unwrap();
         let (mut one, mut second) = (Vec::new(), Vec::new());
         for i in 0..30 {
             std::thread::sleep(Duration::from_millis(400));
-            edit(&mut raw, i * 2);
+            edit(&mut raw, name, i * 2);
             timed(&mut one, || w.save(raw.clone()).unwrap().wait()).unwrap();
             // 直後の保存は、前の自動の記録が終わるのを待つことがある。
-            edit(&mut raw, i * 2 + 1);
+            edit(&mut raw, name, i * 2 + 1);
             timed(&mut second, || w.save(raw.clone()).unwrap().wait()).unwrap();
         }
         w.close().unwrap();
+        if let Some(h) = history {
+            println!("{name} 時点 {}個", h.reader().unwrap().list().len());
+        }
         show(&format!("{name} 保存"), one);
         show(&format!("{name} 直後の保存"), second);
     }
