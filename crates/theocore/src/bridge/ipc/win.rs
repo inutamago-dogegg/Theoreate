@@ -137,7 +137,8 @@ pub(super) fn connect(name: &str) -> Result<File> {
         .custom_flags(FILE_FLAG_OVERLAPPED.0)
         .open(path(name))
         .map_err(|e| match e.raw_os_error() {
-            Some(2 | 231) => Error::Busy,
+            Some(2) => Error::AppRequired,
+            Some(231) => Error::Busy,
             _ => Error::Denied,
         })?;
     unsafe {

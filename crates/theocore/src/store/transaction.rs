@@ -1,15 +1,4 @@
-#[cfg(test)]
-pub(super) use super::failures::step;
 use super::*;
-#[cfg(not(test))]
-#[inline(always)]
-pub(super) fn step() -> Result<()> {
-    Ok(())
-}
-
-pub(super) fn json<T: serde::Serialize>(v: &T) -> String {
-    serde_json::to_string_pretty(v).expect("文字列の表") + "\n"
-}
 pub(super) fn component(n: &str) -> Result<()> {
     if n.is_empty()
         || n.ends_with(char::is_whitespace)
@@ -36,37 +25,11 @@ pub(super) fn unique<'a>(keys: impl Iterator<Item = &'a String>) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn local(p: &Path) -> Result<Option<fs::Metadata>> {
-    match p.symlink_metadata() {
-        Ok(m) if m.is_symlink() => Err(Error::Link(p.into())),
-        Ok(m) => Ok(Some(m)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).at(p),
-    }
-}
-pub(super) fn optional(p: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(p) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        r => r.at(p).map(Some),
-    }
-}
 fn remove(p: &Path) -> Result<()> {
     match fs::remove_file(p) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r.at(p),
     }
-}
-pub(super) fn ensure_dir(dir: &Path) -> Result<()> {
-    #[cfg(unix)]
-    if !dir.as_os_str().is_empty()
-        && !dir.try_exists().at(dir)?
-        && let Some(parent) = dir.parent()
-    {
-        ensure_dir(parent)?;
-        fs::create_dir_all(dir).at(dir)?;
-        return sync::directory(parent).at(parent);
-    }
-    fs::create_dir_all(dir).at(dir)
 }
 fn stage(tmp: &Path, data: &str) -> Result<()> {
     let mut file = File::create_new(tmp).at(tmp)?;
@@ -82,7 +45,7 @@ impl Store {
     }
     pub(super) fn name(&self, k: &str) -> Result<()> {
         valid(k)?;
-        if !(self.layout.accepts)(k) || self.reserved(k) {
+        if self.reserved(k) || !(self.layout.accepts)(k) {
             return Err(Error::Invalid(k.into()));
         }
         Ok(())
@@ -96,7 +59,7 @@ impl Store {
             && parts.next().is_none_or(|n| {
                 matches!(
                     n.to_ascii_lowercase().as_str(),
-                    "lock" | "commit.json" | "previous.json" | "staging"
+                    "lock" | "commit.json" | "previous.json" | "state.json" | "staging" | "history"
                 ) || n.to_ascii_lowercase().starts_with("damaged-")
             })
     }
@@ -160,7 +123,10 @@ impl Store {
             unique(p.keys())?;
             for k in p.keys() {
                 valid(k)?;
-                if k != &self.previous_name() && self.name(k).is_err() {
+                if k != &self.previous_name()
+                    && k != &self.internal("state.json")
+                    && self.name(k).is_err()
+                {
                     return Err(Error::Unknown(k.clone()));
                 }
                 self.path(k)?;
@@ -236,13 +202,17 @@ impl Store {
         step()
     }
     pub(super) fn backup(&self) -> Result<Option<Files>> {
+        Ok(self.backup_parts()?.map(|(files, _)| files))
+    }
+    fn backup_parts(&self) -> Result<Option<(Files, Option<String>)>> {
         let n = self.previous_name();
         let Some(data) = optional(&self.path(&n)?)? else {
             return Ok(None);
         };
-        let files = serde_json::from_str(&data).map_err(|_| Error::Corrupt(n))?;
+        let mut files: Files = serde_json::from_str(&data).map_err(|_| Error::Corrupt(n))?;
+        let state = files.remove(&self.internal("state.json"));
         self.validate(&files)?;
-        Ok(Some(files))
+        Ok(Some((files, state)))
     }
     /// 開けない作品でも直前の原文を読み出す。
     pub fn previous(root: &Path, layout: Layout) -> Result<Files> {
@@ -259,8 +229,8 @@ impl Store {
     ) -> Result<PathBuf> {
         let mut s = Self::empty(root, layout)?;
         let _lock = s.lock()?;
-        let prev = s
-            .backup()?
+        let (prev, state) = s
+            .backup_parts()?
             .ok_or_else(|| Error::Corrupt(s.previous_name()))?;
         let head = s.path(layout.head)?;
         let bytes = match fs::read(&head) {
@@ -269,6 +239,10 @@ impl Store {
         };
         let current = check(&prev, bytes.as_deref())?;
         let mut patch: Patch = prev.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        if let Some(data) = state {
+            s.check_state_version()?;
+            patch.insert(s.internal("state.json"), Some(data));
+        }
         for k in current {
             s.name(&k)?;
             patch.entry(k).or_insert(None);

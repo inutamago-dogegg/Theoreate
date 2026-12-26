@@ -8,22 +8,24 @@ use std::{
     path::{Path, PathBuf},
     thread,
 };
+pub(crate) mod state;
 mod transaction;
+pub use state::{BranchStatus, Confirmation, RequestStatus, stamp};
 use transaction::*;
 mod binary;
-pub use binary::replace_file;
+#[cfg(feature = "history")]
+pub use crate::history;
+use crate::shared::{At, ensure_dir, json, local, optional};
+pub use crate::shared::{Error, Files, Result, replace_file};
+#[cfg(feature = "history")]
+mod history_link;
 mod writer;
 pub use writer::{Receipt, Writer};
 #[cfg(test)]
-mod failures;
+pub(crate) mod failures;
 
-/// 作品の相対名と本文。
-pub type Files = BTreeMap<String, String>;
 /// 変更する本文。None は削除。
 pub type Patch = BTreeMap<String, Option<String>>;
-/// 保存処理の結果。
-pub type Result<T> = std::result::Result<T, Error>;
-
 /// ツールが所有するファイルの規則。
 #[derive(Clone, Copy)]
 pub struct Layout {
@@ -34,87 +36,19 @@ pub struct Layout {
     pub ephemeral: fn(&str) -> bool,
 }
 
-/// 保存失敗の種類。入出力の失敗には元のエラーを保持する。
-#[derive(Debug)]
-pub enum Error {
-    Changed(String),
-    Invalid(String),
-    Unknown(String),
-    Link(PathBuf),
-    Busy(PathBuf, io::Error),
-    Missing(PathBuf, io::Error),
-    Corrupt(String),
-    Newer(String),
-    Full(PathBuf, io::Error),
-    Denied(PathBuf, io::Error),
-    Io(PathBuf, io::Error),
-    Stopped,
-}
-impl Error {
-    /// 入出力の失敗なら元のエラーをそのまま取り出す。
-    pub fn into_io_error(self) -> Option<io::Error> {
-        match self {
-            Self::Busy(_, e)
-            | Self::Missing(_, e)
-            | Self::Full(_, e)
-            | Self::Denied(_, e)
-            | Self::Io(_, e) => Some(e),
-            _ => None,
-        }
-    }
-}
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Busy(_, e)
-            | Self::Missing(_, e)
-            | Self::Full(_, e)
-            | Self::Denied(_, e)
-            | Self::Io(_, e) => Some(e),
-            _ => None,
-        }
-    }
-}
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Busy(p, _) => write!(f, "Busy({})", p.display()),
-            Self::Missing(p, _) => write!(f, "Missing({})", p.display()),
-            Self::Full(p, _) => write!(f, "Full({})", p.display()),
-            Self::Denied(p, _) => write!(f, "Denied({})", p.display()),
-            Self::Io(p, _) => write!(f, "Io({})", p.display()),
-            _ => write!(f, "{self:?}"),
-        }
-    }
-}
-trait At<T> {
-    fn at(self, p: &Path) -> Result<T>;
-}
-impl<T> At<T> for io::Result<T> {
-    fn at(self, p: &Path) -> Result<T> {
-        self.map_err(|e| {
-            let ctor = match e.kind() {
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Error::Full,
-                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-                    Error::Denied
-                }
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Error::Missing,
-                _ => Error::Io,
-            };
-            ctor(p.into(), e)
-        })
-    }
-}
-
 type Hook = Box<dyn FnMut(&Files) -> Result<()> + Send>;
 /// 作品を開いた時点の原文と、再出力した場合の基準。
 pub struct Store {
     root: PathBuf,
     layout: Layout,
     raw: Files,
+    stamps: state::Stamps,
+    branch: BranchStatus,
     canonical: Files,
     pending: Option<(Patch, Files)>,
     hook: Option<Hook>,
+    #[cfg(feature = "history")]
+    history: Option<history::History>,
     queued: bool,
     notify: bool,
     displaced: Option<Files>,
@@ -129,9 +63,13 @@ impl Store {
             root: root.into(),
             layout,
             raw: Files::new(),
+            stamps: state::Stamps::default(),
+            branch: BranchStatus::Unknown,
             canonical: Files::new(),
             pending: None,
             hook: None,
+            #[cfg(feature = "history")]
+            history: None,
             queued: false,
             notify: false,
             displaced: None,
@@ -160,6 +98,7 @@ impl Store {
     ) -> Result<Self> {
         let mut s = Self::empty(root, layout)?;
         let _lock = s.lock()?;
+        s.inspect_state();
         let (raw, canonical) = load(&|n| s.read(n))?;
         s.adopt(raw, canonical)?;
         Ok(s)
@@ -187,6 +126,10 @@ impl Store {
         self.warning.take()
     }
     fn finish(&mut self, patch: Patch, next: Files) {
+        if patch.is_empty() {
+            return;
+        }
+        self.stamps.update(self.layout, &patch);
         for (k, v) in patch {
             if let Some(v) = v {
                 self.raw.insert(k, v);
@@ -231,10 +174,23 @@ impl Store {
     }
     fn save_locked(&mut self, next: Files) -> Result<()> {
         let _lock = self.resume()?;
+        let mut patch = self.changes(&next)?;
+        if patch.is_empty() {
+            return Ok(());
+        }
+        self.check_disk(&patch)?;
+        if !self.raw.is_empty() && patch.keys().any(|k| !(self.layout.ephemeral)(k)) {
+            let prev = self.previous_name();
+            self.path(&prev)?;
+            patch.insert(prev, Some(json(&self.raw)));
+        }
+        self.commit_patch(patch, next)
+    }
+    fn changes(&self, next: &Files) -> Result<Patch> {
         let mut patch = Patch::new();
         // 両方とも名前順なので、変更のないカードを一枚ずつ検索し直さない。
         let mut old = self.canonical.iter().peekable();
-        for (k, v) in &next {
+        for (k, v) in next {
             while let Some((removed, _)) = old.next_if(|(name, _)| *name < k) {
                 patch.insert(removed.clone(), None);
             }
@@ -246,12 +202,15 @@ impl Store {
             patch.insert(removed.clone(), None);
         }
         if patch.is_empty() {
-            return Ok(());
+            return Ok(patch);
         }
         if patch.keys().any(|k| !self.canonical.contains_key(k)) {
             unique(next.keys())?;
         }
         unique(patch.keys())?;
+        Ok(patch)
+    }
+    fn check_disk(&self, patch: &Patch) -> Result<()> {
         let head = self.layout.head;
         for k in
             std::iter::once(head).chain(patch.keys().map(String::as_str).filter(|k| *k != head))
@@ -264,14 +223,13 @@ impl Store {
                 return Err(Error::Changed(k.into()));
             }
         }
-        let prev = self.previous_name();
-        if !self.raw.is_empty() && patch.keys().any(|k| !(self.layout.ephemeral)(k)) {
-            self.path(&prev)?;
-            patch.insert(prev.clone(), Some(json(&self.raw)));
-        }
+        Ok(())
+    }
+    fn commit_patch(&mut self, mut patch: Patch, next: Files) -> Result<()> {
         let mut committed = false;
         let result = self.transaction(&patch, &mut committed);
-        patch.remove(&prev);
+        patch.remove(&self.previous_name());
+        patch.remove(&self.internal("state.json"));
         if let Err(e) = result {
             if committed {
                 self.pending = Some((patch, next));
@@ -296,6 +254,9 @@ impl Store {
         let mut disk = self.raw.clone();
         let mut changed = Vec::new();
         for k in names {
+            if k.eq_ignore_ascii_case(&self.internal("state.json")) {
+                continue;
+            }
             let v = self.read(k)?;
             if v.as_ref() != disk.get(k) {
                 changed.push(k.to_owned());
@@ -317,6 +278,7 @@ impl Store {
         for files in [&raw, &canonical] {
             self.validate(files)?;
         }
+        self.stamps.adopt(self.layout, &self.raw, &raw);
         let old = std::mem::replace(&mut self.raw, raw);
         if self.notify && self.displaced.is_none() {
             self.displaced = Some(old);
