@@ -24,10 +24,10 @@ function Plan([string]$text) {
 }
 foreach ($c in @(
         @('', ''), @('p1', '1=p1'), @('r1', '2=r1'), @('p1 c1', '1=p1 2=c1'), @('r1 r2', '1=r2 2=r1'),
-        @('t1 d1 r1', '1=d1 2=r1'), @('c1 p1 t1', '1=p1 2=t1'), @('c1@1 c2 p1 r1 t1', '2=r1'), @('r1@2 c1 p1 r2', '1=p1'),
+        @('t1 d1 r1', '1=d1 2=r1'), @('c1 p1 t1', '1=c1 2=t1'), @('c1@1 c2 p1 r1 t1', '2=r1'), @('r1@2 c1 p1 r2', '1=c1'),
         @('p1@1 r1@2 p2 r2', ''), @('p1@1 p2', '2=p2'), @('p1@1 p2 t1', '2=t1'), @('r1@1 p1 p2', '2=p1'), @('r1@1 p1 r2', '2=r2'),
         @('p2@2 p1@1 t1', ''), @('p1@2 c1 t1', '1=c1'), @('p1@2 t1', '1=t1'), @('r2 r1', '1=r1 2=r2'),
-        @('wt1 wp1', 'window=wp1'), @('wt1@window wp1 p1', '1=p1'), @('p1@1 r1@2 wd1 wr1 p2', 'window=wr1'))) {
+        @('wt1 wp1', 'window=wp1'), @('p1 c1 p2', '1=p1 2=c1'), @('wt1 wc1 wp1', 'window=wc1'), @('wt1@window wp1 p1', '1=p1'), @('p1@1 r1@2 wd1 wr1 p2', 'window=wr1'))) {
     $got = Plan $c[0]
     Check "順番 [$($c[0])] -> [$($c[1])]" ($got -eq $c[1]) $got
 }
@@ -127,7 +127,7 @@ try {
     Check '-Status に動くものと待つものとフォルダが出る' ($text -match '枠1  Theopuzzle' -and $text -match '枠2  Theorenone' -and $text -match '窓  Theotale' -and $text.Contains($work) -and ([regex]::Matches($text, '(?m)^  The')).Count -eq 6)
     # p1 は枠1、r1 は枠2にいる。
     Go w1; [void](Wait-For { (Names) -contains 'w2' }); Go w2
-    foreach ($step in @('p1', 'p2'), @('r1', 'r2'), @('p2', 'c'), @('r2', 'd'), @('c', 't')) {
+    foreach ($step in @('p1', 'c'), @('r1', 'r2'), @('c', 'p2'), @('r2', 'd'), @('p2', 't')) {
         Go $step[0]
         $next = $step[1]
         $ok = Wait-For { (Names) -contains $next }

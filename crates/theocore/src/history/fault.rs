@@ -60,6 +60,7 @@ fn prepare(action: &str) -> Folder {
     let mut a = data(true);
     a.insert(L.head.into(), "途中".into());
     a.insert("extra.json".into(), "途中2".into());
+    a.insert("graph.json".into(), "途中3".into());
     s.save(a).unwrap();
     clock.store(3, Ordering::Relaxed);
     let mut b = data(true);

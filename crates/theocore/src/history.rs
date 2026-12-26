@@ -9,7 +9,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 #[cfg(test)]
@@ -634,10 +634,16 @@ impl Prepared {
     }
 }
 impl Reader {
-    /// 時刻順に時点と名前を返す。
+    /// 時刻順に時点と名前を返す。時刻の読めない時点は、番号が一つ前の時点の次に置く。
     pub fn list(&self) -> Vec<Entry> {
         let c = &self.disk.catalog;
-        c.points
+        let entry = |id: &String, point| Entry {
+            id: id.clone(),
+            label: self.disk.labels.points.get(id).cloned(),
+            point,
+        };
+        let mut list: Vec<_> = c
+            .points
             .iter()
             .map(|p| {
                 let point = if p.files.values().all(|h| c.packs.contains_key(h)) {
@@ -645,18 +651,19 @@ impl Reader {
                 } else {
                     Err(Error::Corrupt(p.id.clone()))
                 };
-                Entry {
-                    id: p.id.clone(),
-                    label: self.disk.labels.points.get(&p.id).cloned(),
-                    point,
-                }
+                entry(&p.id, point)
             })
-            .chain(c.broken.iter().map(|id| Entry {
-                id: id.clone(),
-                label: self.disk.labels.points.get(id).cloned(),
-                point: Err(Error::Corrupt(id.clone())),
-            }))
-            .collect()
+            .collect();
+        let mut broken: Vec<_> = c.broken.iter().collect();
+        broken.sort_by(|a, b| order(a, b));
+        for id in broken {
+            let at = (0..list.len())
+                .filter(|&i| order(&list[i].id, id).is_lt())
+                .max_by(|&i, &j| order(&list[i].id, &list[j].id))
+                .map_or(0, |i| i + 1);
+            list.insert(at, entry(id, Err(Error::Corrupt(id.clone()))));
+        }
+        list
     }
     /// 指定した名前の原文を読む。None なら全部。
     pub fn read(&mut self, id: &str, names: Option<&BTreeSet<String>>) -> Result<Files> {
