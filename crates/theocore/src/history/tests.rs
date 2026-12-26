@@ -121,6 +121,9 @@ fn busy_restore_and_deferred_hook() {
 fn blocked_and_retry() {
     let (_dir, mut s, h) = setup();
     let id = rows(&h)[0].id.clone();
+    let seen = s.stamp();
+    h.fork(&mut s, &seen, None, "別".into()).unwrap();
+    let active = h.branch();
     let path = &h.0.dir;
     let saved = path.with_file_name("saved");
     fs::rename(path, &saved).unwrap();
@@ -129,11 +132,14 @@ fn blocked_and_retry() {
     assert!(s.take_warning().is_some());
     let seen = s.stamp();
     assert!(h.restore(&mut s, &seen, &id).is_err());
+    assert!(h.fork(&mut s, &seen, None, "新".into()).is_err());
+    assert!(h.switch(&mut s, &seen, &id).is_err());
+    assert_eq!(h.branch(), active);
     assert_eq!(*s.raw(), data(true));
     fs::remove_file(path).unwrap();
     fs::rename(saved, path).unwrap();
     h.close(&s).unwrap();
-    assert_eq!(rows(&h).len(), 2);
+    assert_eq!(rows(&h).len(), 3);
 }
 
 #[test]
@@ -388,3 +394,94 @@ fn writer_close_and_references() {
 #[cfg(feature = "fault")]
 #[path = "fault.rs"]
 mod fault;
+
+#[test]
+fn views_labels_and_recovery() {
+    let (dir, mut s, h) = setup();
+    let first = h.branch().unwrap();
+    let seen = s.stamp();
+    let fork = h.fork(&mut s, &seen, None, "同名".into()).unwrap();
+    let second = fork.after;
+    assert_eq!(fork.after_stamp, seen);
+    assert!(h.switch(&mut s, &seen, &second).unwrap().is_none());
+    let mut changed = s.raw().clone();
+    changed.insert(view(), "別視点".into());
+    s.save(changed.clone()).unwrap();
+    h.switch(&mut s, &seen, &first).unwrap().unwrap();
+    assert_eq!(s.raw(), &data(false));
+    h.switch(&mut s, &seen, &second).unwrap().unwrap();
+    assert_eq!(s.raw(), &changed);
+    assert_eq!(rows(&h).len(), 2);
+    h.rename_branch(&first, "同名".into()).unwrap();
+    assert!(matches!(
+        h.delete_branch(&second),
+        Err(BranchError::Current)
+    ));
+    h.delete_branch(&first).unwrap();
+    assert!(h.switch(&mut s, &seen, &first).is_err());
+    h.undelete_branch(&first).unwrap();
+    let labels = h.0.dir.join("labels");
+    h.rename_branch(&second, "別".into()).unwrap();
+    fs::write(&labels, b"?").unwrap();
+    let list = h.reader().unwrap().branches();
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().all(|b| b.labels_damaged));
+    h.switch(&mut s, &seen, &first).unwrap().unwrap();
+    fs::write(dir.join(L.workspace).join("state.json"), b"?").unwrap();
+    let mut reopened = open(&dir).unwrap();
+    let (h, choice) = reopened.history(Options::default());
+    assert_eq!(choice, Choice::Matching);
+    assert_eq!(
+        h.reader()
+            .unwrap()
+            .branches()
+            .iter()
+            .filter(|b| b.current)
+            .count(),
+        1
+    );
+    let other = if h.branch().as_ref() == Some(&first) {
+        &second
+    } else {
+        &first
+    };
+    h.switch(&mut reopened, &seen, other).unwrap().unwrap();
+    let newer = br#"{"format":2}"#;
+    fs::write(&labels, newer).unwrap();
+    assert!(matches!(
+        h.rename_branch(other, "不可".into()),
+        Err(Error::Newer(_))
+    ));
+    assert!(matches!(
+        h.fork(&mut reopened, &seen, None, "不可".into()),
+        Err(Error::Newer(_))
+    ));
+    assert_eq!(fs::read(labels).unwrap(), newer);
+}
+
+#[test]
+fn external_and_legacy_changes_follow_branch() {
+    let (dir, mut s, h) = setup();
+    let first = h.branch().unwrap();
+    let seen = s.stamp();
+    let second = h.fork(&mut s, &seen, None, "別".into()).unwrap().after;
+    fs::write(dir.join(L.head), "外").unwrap();
+    let mut s = open(&dir).unwrap();
+    let (h, _) = s.history(Options::default());
+    let seen = s.stamp();
+    let r = h.switch(&mut s, &seen, &first).unwrap().unwrap();
+    assert_eq!(r.before_stamp, seen);
+    assert_eq!(
+        h.reader().unwrap().read(&r.before, None).unwrap()[L.head],
+        "外"
+    );
+    open(&dir).unwrap().save(data(true)).unwrap();
+    let mut s = open(&dir).unwrap();
+    let (h, _) = s.history(Options::default());
+    let seen = s.stamp();
+    h.switch(&mut s, &seen, &second).unwrap().unwrap();
+    assert_eq!(s.raw()[L.head], "外");
+    let seen = s.stamp();
+    h.switch(&mut s, &seen, &first).unwrap().unwrap();
+    assert_eq!(s.raw(), &data(true));
+}

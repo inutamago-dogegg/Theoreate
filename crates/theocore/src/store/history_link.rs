@@ -1,5 +1,5 @@
 use super::*;
-use crate::history::{Choice, History, Options, Reason, Restored};
+use crate::history::{Addition, BranchError, Choice, History, Options, Reason, Restored, Target};
 impl Store {
     /// 履歴を接続する。記録の失敗は take_warning に残す。
     pub fn history(&mut self, options: Options) -> (History, Choice) {
@@ -57,6 +57,54 @@ impl History {
 
     /// 見ていた印を確かめ、原文と案をまとめて戻す。
     pub fn restore(&self, s: &mut Store, seen: &str, id: &str) -> Result<Restored> {
+        self.change(s, seen, Target::Restore(id))
+    }
+    /// 今の形または指定時点から別案を作り、移る。
+    pub fn fork(
+        &self,
+        s: &mut Store,
+        seen: &str,
+        from: Option<&str>,
+        name: String,
+    ) -> Result<Restored> {
+        self.change(s, seen, Target::Fork(from, name))
+    }
+    /// 案の末尾へ移る。今の案なら書き込まない。
+    pub fn switch(&self, s: &mut Store, seen: &str, id: &str) -> Result<Option<Restored>> {
+        self.check(s)?;
+        if self.branch().as_deref() == Some(id) {
+            return Ok(None);
+        }
+        self.change(s, seen, Target::Switch(id)).map(Some)
+    }
+    /// 作品を復旧してから別案の時点と状態の両方を調べる。
+    pub fn store_request_status(
+        &self,
+        s: &mut Store,
+        id: &str,
+        time: Option<u64>,
+    ) -> Result<RequestStatus> {
+        self.check(s)?;
+        self.check_busy()?;
+        let _lock = s.resume()?;
+        self.status_locked(s.read_state(), id, time)
+    }
+    /// 作品を変えず、開いていない案へ一時点を足す。
+    pub fn add_to_branch(
+        &self,
+        s: &mut Store,
+        request: Addition<'_>,
+    ) -> std::result::Result<Confirmation, BranchError> {
+        self.check(s)?;
+        self.check_busy()?;
+        let _lock = s.resume()?;
+        s.validate(request.raw)?;
+        if !request.raw.contains_key(s.layout.head) {
+            return Err(Error::Invalid(s.layout.head.into()).into());
+        }
+        self.add_locked(s.read_state()?, request)
+    }
+    fn change(&self, s: &mut Store, seen: &str, target: Target<'_>) -> Result<Restored> {
         self.check(s)?;
         self.check_busy()?;
         let lock = s.resume()?;
@@ -67,10 +115,10 @@ impl History {
         }
 
         let mut patch = Patch::new();
-        let prepared = self.prepare_locked(lock, s.raw(), state, id, |raw| {
+        let prepared = self.prepare_locked(lock, s.raw(), state, target, |raw| {
             s.validate(raw)?;
             if !raw.contains_key(s.layout.head) {
-                return Err(Error::Corrupt(id.into()));
+                return Err(Error::Corrupt(s.layout.head.into()));
             }
 
             for k in raw.keys().chain(s.raw().keys()) {

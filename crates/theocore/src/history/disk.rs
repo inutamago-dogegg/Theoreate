@@ -72,7 +72,7 @@ pub(super) fn put(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
 pub(super) struct Labels {
     format: u64,
     pub points: Files,
-    branches: BTreeMap<String, serde_json::Value>,
+    pub branches: BTreeMap<String, serde_json::Value>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -85,7 +85,17 @@ fn labels(path: &Path) -> Result<Option<Labels>> {
     let bad = || Error::Corrupt(path.display().to_string());
     let value: serde_json::Value = serde_json::from_slice(&data).map_err(|_| bad())?;
     match value["format"].as_u64() {
-        Some(1) => serde_json::from_value(value).map(Some).map_err(|_| bad()),
+        Some(1) => {
+            let labels: Labels = serde_json::from_value(value).map_err(|_| bad())?;
+            if labels.branches.values().any(|l| {
+                !l.is_object()
+                    || !(l["name"].is_string() || l["name"].is_null())
+                    || !(l["deleted"].is_u64() || l["deleted"].is_null())
+            }) {
+                return Err(bad());
+            }
+            Ok(Some(labels))
+        }
         Some(2..) => Err(Error::Newer(path.display().to_string())),
         _ => Err(bad()),
     }
@@ -288,6 +298,14 @@ impl Disk {
         self.write_label(dir, id, name)
     }
     pub(super) fn write_label(&mut self, dir: &Path, id: &str, name: Option<String>) -> Result<()> {
+        if let Some(name) = name {
+            self.labels.points.insert(id.into(), name);
+        } else {
+            self.labels.points.remove(id);
+        }
+        self.write_labels(dir)
+    }
+    pub(super) fn write_labels(&self, dir: &Path) -> Result<()> {
         if self.damaged_labels && local(&dir.join("labels.old"))?.is_none() {
             return Err(Error::Corrupt("labels".into()));
         }
@@ -296,11 +314,6 @@ impl Disk {
             && let Some(old) = optional(&dir.join("labels"))?
         {
             put(dir, "labels.old", old.as_bytes())?;
-        }
-        if let Some(name) = name {
-            self.labels.points.insert(id.into(), name);
-        } else {
-            self.labels.points.remove(id);
         }
         put(dir, "labels", json(&self.labels).as_bytes())
     }

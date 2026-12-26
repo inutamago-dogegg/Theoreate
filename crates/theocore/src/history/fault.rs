@@ -27,6 +27,28 @@ fn child() {
     inject(n);
     s.on_step(|_| step().map_err(|_| io::Error::other("fault")));
     match action.as_str() {
+        "fork" => {
+            let seen = s.stamp();
+            h.fork(&mut s, &seen, Some(&id), "別".into()).unwrap();
+        }
+        "switch" | "same" => {
+            let seen = s.stamp();
+            h.switch(&mut s, &seen, &id).unwrap().unwrap();
+        }
+        "add" => {
+            let mark = stamp(L.ephemeral, &data(true));
+            h.add_to_branch(
+                &mut s,
+                Addition {
+                    branch: &id,
+                    seen: &mark,
+                    id: "r",
+                    body: "追加",
+                    raw: &edited(),
+                },
+            )
+            .unwrap();
+        }
         "record" => {
             h.named(&s, "名".into()).unwrap();
         }
@@ -68,6 +90,17 @@ fn prepare(action: &str) -> Folder {
     s.save(b).unwrap();
     clock.store(4, Ordering::Relaxed);
     s.save(data(true)).unwrap();
+    if matches!(action, "switch" | "same" | "add") {
+        let seen = s.stamp();
+        let id = h.branch().unwrap();
+        h.fork(
+            &mut s,
+            &seen,
+            if action == "same" { None } else { Some(&id) },
+            "別".into(),
+        )
+        .unwrap();
+    }
     if action == "compact" {
         clock.store(40 * DAY, Ordering::Relaxed);
         assert_eq!(h.prune(0).unwrap(), 1);
@@ -77,7 +110,9 @@ fn prepare(action: &str) -> Folder {
 
 #[test]
 fn crash_each_step() {
-    for action in ["record", "restore", "prune", "compact"] {
+    for action in [
+        "record", "restore", "prune", "compact", "fork", "switch", "same", "add",
+    ] {
         for n in 1.. {
             let dir = prepare(action);
             let mut c = Command::new(std::env::current_exe().unwrap())
@@ -111,6 +146,51 @@ fn crash_each_step() {
             let mut s = open(&dir).unwrap();
             let mut restored = data(false);
             restored.insert(view(), "後".into());
+            if matches!(action, "fork" | "switch" | "same" | "add") {
+                let (h, choice) = s.history(Options::default());
+                let list = rows(&h);
+                let first = &list[0].id;
+                let original = h.branch().as_ref() == Some(first);
+                if !original || action != "fork" {
+                    assert_eq!(choice, Choice::Recorded);
+                }
+                assert_eq!(
+                    *s.raw(),
+                    if original || action == "same" {
+                        data(true)
+                    } else {
+                        restored
+                    }
+                );
+                let branches = h.reader().unwrap().branches();
+                assert_eq!(
+                    branches.len(),
+                    if action == "fork" && original { 1 } else { 2 }
+                );
+                if action == "add" {
+                    assert!(!original);
+                    let added = list
+                        .iter()
+                        .filter(|e| e.point.as_ref().unwrap().reason == Reason::Added)
+                        .count();
+                    assert!(added <= 1);
+                    let status = h.store_request_status(&mut s, "r", None).unwrap();
+                    assert_eq!(matches!(status, RequestStatus::Confirmed(_)), added == 1);
+                    let last = &branches.iter().find(|b| &b.id == first).unwrap().last;
+                    let mut expected = if added == 1 { edited() } else { data(true) };
+                    expected.remove(&view());
+                    assert_eq!(h.reader().unwrap().read(last, None).unwrap(), expected);
+                    if done {
+                        assert_eq!(added, 1)
+                    }
+                } else if done {
+                    assert_eq!(original, matches!(action, "switch" | "same"))
+                }
+                if done {
+                    break;
+                }
+                continue;
+            }
             if matches!(action, "record" | "restore") {
                 assert!(s.raw() == &edited() || (action == "restore" && s.raw() == &restored));
             } else {

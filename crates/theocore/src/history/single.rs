@@ -111,7 +111,30 @@ fn worker() {
     let target = h.reader().unwrap().list()[0].id.clone();
     h.save(&current, Reason::Named, Some("編集".into()))
         .unwrap();
-    let p = h.prepare(&current, state.as_deref(), &target).unwrap();
+    let p = match action.as_str() {
+        "fork" => h
+            .prepare_fork(&current, state.as_deref(), Some(&target), "別".into())
+            .unwrap(),
+        "switch" | "same" => h
+            .prepare_switch(&current, state.as_deref(), &target)
+            .unwrap()
+            .unwrap(),
+        "add" => {
+            h.add(
+                state.as_deref(),
+                Addition {
+                    branch: &target,
+                    seen: &stamp(|_| false, &raw("開始")),
+                    id: "r",
+                    body: "追加",
+                    raw: &raw("追加"),
+                },
+            )
+            .unwrap();
+            return;
+        }
+        _ => h.prepare(&current, state.as_deref(), &target).unwrap(),
+    };
     let bytes = serde_json::to_vec(&(&p.restored.raw, Some(&p.state))).unwrap();
     replace_file(&path, Some(&old), &bytes).unwrap();
     p.done().unwrap();
@@ -512,4 +535,205 @@ fn other_process_releases_lock() {
     busy(result);
     assert!(elapsed < Duration::from_secs(1));
     h.save(&raw("次"), Reason::Auto, None).unwrap();
+}
+
+#[test]
+fn branch_crashes() {
+    for action in ["fork", "switch", "same", "add"] {
+        for n in 1..=150 {
+            let dir = Temp::new();
+            let h = history(&dir.0);
+            h.open(&raw("開始"), None).unwrap();
+            let first = h.branch().unwrap();
+            let state = if action == "fork" {
+                None
+            } else {
+                let p = h
+                    .prepare_fork(&raw("開始"), None, None, "別".into())
+                    .unwrap();
+                let text = p.state.clone();
+                p.done().unwrap();
+                Some(text)
+            };
+            let old = h.branch().unwrap();
+            let initial = raw(if action == "same" { "開始" } else { "編集" });
+            let path = dir.0.join("draft");
+            fs::write(&path, serde_json::to_vec(&(&initial, &state)).unwrap()).unwrap();
+            let status = wait(&mut child(&dir.0, action, n).spawn().unwrap());
+            assert!(status.success() || status.code() == Some(83));
+            let (current, text): (Files, Option<String>) =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let h = history(&dir.0);
+            h.open(&current, text.as_deref()).unwrap();
+            let now = h.branch().unwrap();
+            let expected = text
+                .as_deref()
+                .map(|t| State::parse(t).unwrap().branch().unwrap().to_owned())
+                .unwrap_or_else(|| first.clone());
+            assert_eq!(now, expected);
+            if now == old {
+                assert_eq!(current, initial)
+            } else {
+                assert_eq!(current, raw("開始"));
+                assert_eq!(now == first, action != "fork");
+            }
+            let list = h.reader().unwrap().branches();
+            assert_eq!(
+                list.len(),
+                if action == "fork" && now == old { 1 } else { 2 }
+            );
+            if action == "add" {
+                assert_eq!(old, now);
+                let mut reader = h.reader().unwrap();
+                let last = &list.iter().find(|b| b.id == first).unwrap().last;
+                let added = matches!(
+                    h.request_status(text.as_deref(), "r", None).unwrap(),
+                    state::RequestStatus::Confirmed(_)
+                );
+                assert_eq!(
+                    reader.read(last, None).unwrap(),
+                    raw(if added { "追加" } else { "開始" })
+                );
+                if status.success() {
+                    assert!(added)
+                }
+            } else if status.success() {
+                assert_ne!(old, now)
+            }
+            if status.success() {
+                break;
+            }
+            assert!(n < 150);
+        }
+    }
+}
+
+#[test]
+fn added_retry_and_retention() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    let first = h.branch().unwrap();
+    let parent = h.save(&raw("中"), Reason::Auto, None).unwrap();
+    h.save(&raw("後"), Reason::Auto, None).unwrap();
+    let p = h
+        .prepare_fork(&raw("今"), None, Some(&parent), "別".into())
+        .unwrap();
+    let text = p.state.clone();
+    let second = p.restored.after.clone();
+    p.done().unwrap();
+    let request = Addition {
+        branch: &first,
+        seen: &stamp(|_| false, &raw("今")),
+        id: "1",
+        body: "一",
+        raw: &raw("追加"),
+    };
+    let reply = h.add(Some(&text), request).unwrap();
+    assert_eq!(h.add(Some(&text), request).unwrap(), reply);
+    assert!(matches!(
+        h.add(
+            Some(&text),
+            Addition {
+                body: "二",
+                ..request
+            }
+        ),
+        Err(BranchError::History(Error::RequestMismatch))
+    ));
+    assert!(
+        matches!(h.add(Some(&text),Addition{id:"2",..request}),Err(BranchError::History(Error::Stale{current,changed:Some(names)})) if current==reply.stamp && names==["draft"])
+    );
+    assert!(matches!(
+        h.add(
+            Some(&text),
+            Addition {
+                id: "3",
+                branch: &second,
+                ..request
+            }
+        ),
+        Err(BranchError::Current)
+    ));
+    h.add(
+        Some(&text),
+        Addition {
+            id: "4",
+            seen: &reply.stamp,
+            raw: &raw("次"),
+            ..request
+        },
+    )
+    .unwrap();
+    h.delete_branch(&first).unwrap();
+    let old = History::new(
+        &h.0.dir,
+        |_| false,
+        Options {
+            interval: 0,
+            now: Arc::new(|| 90 * 86_400_000),
+        },
+    );
+    old.prune(0).unwrap();
+    assert_eq!(
+        old.request_status(Some(&text), "1", None).unwrap(),
+        state::RequestStatus::Confirmed(reply)
+    );
+    let mut reader = old.reader().unwrap();
+    assert_eq!(reader.read(&parent, None).unwrap(), raw("中"));
+    let branches = reader.branches();
+    let fork = branches.iter().find(|b| b.id == second).unwrap();
+    assert_eq!(fork.parent_branch.as_ref(), Some(&first));
+    assert_eq!(fork.parent_point.as_ref(), Some(&parent));
+    assert_eq!(
+        reader
+            .list()
+            .into_iter()
+            .filter(|e| e.point.as_ref().unwrap().reason == Reason::Added)
+            .count(),
+        2
+    );
+}
+
+#[test]
+#[ignore]
+fn branch_timing() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    let mut files: Files = (0..1000)
+        .map(|i| (i.to_string(), format!("文{i}")))
+        .collect();
+    h.open(&files, None).unwrap();
+    let first = h.branch().unwrap();
+    let mut state = None;
+    for i in 1..100 {
+        if matches!(i, 33 | 66) {
+            let p = h
+                .prepare_fork(&files, state.as_deref(), None, i.to_string())
+                .unwrap();
+            state = Some(p.state.clone());
+            p.done().unwrap();
+        } else {
+            files.insert("0".into(), i.to_string());
+            h.save(&files, Reason::Auto, None).unwrap();
+        }
+    }
+    let start = Instant::now();
+    let reader = h.reader().unwrap();
+    assert_eq!(reader.branches().len(), 3);
+    eprintln!("案の一覧 {:?}", start.elapsed());
+    assert_eq!(reader.list().len(), 100);
+    let start = Instant::now();
+    let p = h
+        .prepare_switch(&files, state.as_deref(), &first)
+        .unwrap()
+        .unwrap();
+    replace_file(
+        &dir.0.join("draft"),
+        None,
+        &serde_json::to_vec(&(&p.restored.raw, &p.state)).unwrap(),
+    )
+    .unwrap();
+    p.done().unwrap();
+    eprintln!("移動 {:?}", start.elapsed());
 }

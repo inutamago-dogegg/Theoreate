@@ -23,6 +23,9 @@ use std::{
 #[path = "history/disk.rs"]
 mod disk;
 use disk::*;
+mod branches;
+pub(crate) use branches::Target;
+pub use branches::{Addition, Branch, BranchError};
 mod imports;
 mod locking;
 #[path = "history/maintenance.rs"]
@@ -101,6 +104,8 @@ impl Default for Options {
 #[derive(Clone, Debug)]
 pub struct Restored {
     pub before: String,
+    pub before_stamp: String,
+    pub after_stamp: String,
     pub after: String,
     pub raw: Files,
 }
@@ -120,6 +125,7 @@ struct Session {
 
 /// 保存とは独立した読み取り用の写し。
 pub struct Reader {
+    branch: Option<String>,
     dir: PathBuf,
     ephemeral: fn(&str) -> bool,
     disk: Disk,
@@ -223,8 +229,23 @@ impl History {
             .ok()
             .and_then(|s| s.as_ref())
             .and_then(|s| s.branch.as_ref());
-        let points = &d.catalog.points;
         let current = hashes(self.0.ephemeral, raw);
+        if let Some(p) = d.catalog.intent.clone()
+            && p.reason == Reason::Branch
+            && p.id == p.branch
+            && serial(&p.id).is_some()
+            && Some(&p.id) == recorded
+            && p.files == current
+            && !d.catalog.points.iter().any(|q| q.id == p.id)
+            && d.catalog
+                .points
+                .iter()
+                .any(|q| Some(&q.id) == p.parent.as_ref() && q.files == p.files)
+        {
+            d.writable()?;
+            self.publish(&mut d, &p)?;
+        }
+        let points = &d.catalog.points;
         let branch = if let Some(b) = recorded.filter(|b| points.iter().any(|p| &p.branch == *b)) {
             *choice = Choice::Recorded;
             Some(b.clone())
@@ -276,13 +297,28 @@ impl History {
         time: Option<u64>,
     ) -> Result<state::RequestStatus> {
         let _lock = self.lock()?;
-        let d = self.load(false)?;
-        State::request_status(
-            text.map(State::parse).transpose(),
+        self.status_locked(text.map(State::parse).transpose(), id, time)
+    }
+    pub(crate) fn status_locked(
+        &self,
+        state: Result<Option<State>>,
+        id: &str,
+        time: Option<u64>,
+    ) -> Result<state::RequestStatus> {
+        let d = self.load(true)?;
+        if let Some(reply) = d.added(id, None, None)? {
+            return Ok(state::RequestStatus::Confirmed(reply));
+        }
+        let status = State::request_status(
+            state,
             |b| d.catalog.points.iter().any(|p| p.branch == b),
             id,
             time,
-        )
+        )?;
+        if !d.catalog.broken.is_empty() && status == state::RequestStatus::NotConfirmed {
+            return Ok(state::RequestStatus::Unknown);
+        }
+        Ok(status)
     }
     /// 束を展開せず、最新時点の印を読む。索引の破損時は再構築する。
     pub fn last_stamp(&self) -> Result<Option<String>> {
@@ -308,6 +344,16 @@ impl History {
     pub fn save(&self, raw: &Files, reason: Reason, name: Option<String>) -> Result<String> {
         self.capture(raw, reason, name, false)
     }
+    fn flush_deferred(&self, d: &mut Disk) -> Result<()> {
+        let deferred = self.0.deferred.lock().unwrap().take();
+        if let Some(previous) = deferred
+            && let Err(e) = self.record(d, &previous, Reason::Auto, None)
+        {
+            self.0.deferred.lock().unwrap().get_or_insert(previous);
+            return Err(e);
+        }
+        Ok(())
+    }
     fn capture(
         &self,
         raw: &Files,
@@ -317,13 +363,7 @@ impl History {
     ) -> Result<String> {
         let _lock = self.lock()?;
         let mut d = self.load(false)?;
-        let deferred = self.0.deferred.lock().unwrap().take();
-        if let Some(previous) = deferred
-            && let Err(e) = self.record(&mut d, &previous, Reason::Auto, None)
-        {
-            self.0.deferred.lock().unwrap().get_or_insert(previous);
-            return Err(e);
-        }
+        self.flush_deferred(&mut d)?;
         if use_interval && self.0.pending.lock().unwrap().is_none() {
             let branch = self.branch();
             if let Some(p) = d
@@ -522,6 +562,7 @@ impl History {
     /// 別スレッドで使える読み取り用の写しを開く。
     pub fn reader(&self) -> Result<Reader> {
         Ok(Reader {
+            branch: self.branch(),
             dir: self.0.dir.clone(),
             ephemeral: self.0.ephemeral,
             disk: Disk::scan(&self.0.dir, true)?,
@@ -535,7 +576,7 @@ impl History {
             lock,
             current,
             text.map(State::parse).transpose()?,
-            id,
+            Target::Restore(id),
             |_| Ok(()),
         )
     }
@@ -544,7 +585,7 @@ impl History {
         lock: File,
         current: &Files,
         state: Option<State>,
-        id: &str,
+        target: Target<'_>,
         validate: impl FnOnce(&Files) -> Result<()>,
     ) -> Result<Prepared> {
         let reservation = locking::Reservation::new(&self.0.dir)?;
@@ -552,53 +593,104 @@ impl History {
         let mut d = self.load(true)?;
         d.writable()?;
         let dir = &self.0.dir;
-        if !d
-            .catalog
-            .points
-            .iter()
-            .any(|p| p.id == id && Some(&p.branch) == self.0.branch.lock().unwrap().as_ref())
-        {
-            return Err(if d.catalog.broken.contains(id) {
-                Error::Corrupt(id.into())
-            } else {
-                Error::Unknown(id.into())
-            });
-        }
-        let mut raw = d.get(dir, id, None)?;
-        raw.retain(|k, _| !(self.0.ephemeral)(k));
-        raw.extend(
-            current
-                .iter()
-                .filter(|(k, _)| (self.0.ephemeral)(k))
-                .map(|(k, v)| (k.clone(), v.clone())),
-        );
-
-        validate(&raw)?;
-        let before = self.record(&mut d, current, Reason::BeforeRestore, None)?;
         let branch = self
-            .0
-            .branch
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| Error::Unknown(before.clone()))?;
-        state.branch = Some(branch.clone());
-
-        let after = if raw == *current {
-            before.clone()
+            .branch()
+            .ok_or_else(|| Error::Unknown("branch".into()))?;
+        if let Some(other) = state.branch()
+            && other != branch
+            && d.catalog.points.iter().any(|p| p.branch == other)
+        {
+            return Err(Error::Changed("state.json".into()));
+        }
+        let source = match &target {
+            Target::Restore(id) => {
+                if d.catalog
+                    .points
+                    .iter()
+                    .any(|p| p.id == *id && p.branch != branch)
+                {
+                    return Err(Error::Unknown((*id).into()));
+                }
+                Some((*id).to_owned())
+            }
+            Target::Switch(id) => Some(d.active(id)?.id.clone()),
+            Target::Fork(from, _) => from.map(str::to_owned),
+        };
+        let mut raw = match &source {
+            Some(id) => d.get(dir, id, None)?,
+            None => current.clone(),
+        };
+        let ephemeral = self.0.ephemeral;
+        raw.retain(|k, _| !ephemeral(k));
+        let views: Files = current
+            .iter()
+            .filter(|(k, _)| ephemeral(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let incoming = if let Target::Switch(id) = &target {
+            state.views.remove(*id)
         } else {
-            d.next()?
+            None
         };
-        let point = Point {
-            id: after.clone(),
-            branch,
-            parent: Some(before.clone()),
-            from: Some(id.into()),
-            time: (self.0.options.now)().max(d.catalog.points.last().map_or(0, |p| p.time)),
-            reason: Reason::Restored,
-            request: None,
-            files: hashes(self.0.ephemeral, &raw),
+        raw.extend(
+            incoming
+                .unwrap_or_else(|| views.clone())
+                .into_iter()
+                .filter(|(k, _)| ephemeral(k)),
+        );
+        validate(&raw)?;
+        let restore = matches!(&target, Target::Restore(_));
+        if !restore {
+            state.views.insert(branch.clone(), views);
+        }
+        self.flush_deferred(&mut d)?;
+        let before = self.record(
+            &mut d,
+            current,
+            if restore {
+                Reason::BeforeRestore
+            } else {
+                Reason::Auto
+            },
+            None,
+        )?;
+        let files = hashes(ephemeral, &raw);
+        let time = (self.0.options.now)().max(d.catalog.points.last().map_or(0, |p| p.time));
+        let point = match target {
+            Target::Switch(id) => d.active(id)?.clone(),
+            Target::Restore(id) => Point {
+                id: if raw == *current {
+                    before.clone()
+                } else {
+                    d.next()?
+                },
+                branch,
+                parent: Some(before.clone()),
+                from: Some(id.into()),
+                time,
+                reason: Reason::Restored,
+                request: None,
+                files,
+            },
+            Target::Fork(_, name) => {
+                let id = d.next()?;
+                d.set_branch(dir, &id, branches::LabelChange::Name(name))?;
+                Point {
+                    id: id.clone(),
+                    branch: id,
+                    parent: Some(source.unwrap_or_else(|| before.clone())),
+                    from: None,
+                    time,
+                    reason: Reason::Branch,
+                    request: None,
+                    files,
+                }
+            }
         };
+        state.branch = Some(point.branch.clone());
+        let after = point.id.clone();
+        let before_stamp = stamp(ephemeral, current);
+        let after_stamp = state::mark(&point.files);
         d.catalog.intent = Some(point.clone());
         d.index(dir)?;
 
@@ -608,7 +700,13 @@ impl History {
             history: self.clone(),
             disk: d,
             point,
-            restored: Restored { before, after, raw },
+            restored: Restored {
+                before,
+                after,
+                raw,
+                before_stamp,
+                after_stamp,
+            },
             state: state.text(),
         })
     }
@@ -626,6 +724,7 @@ pub struct Prepared {
 impl Prepared {
     /// 下書きと案の確定後に、復元後の時点を残す。
     pub fn done(mut self) -> Result<()> {
+        *self.history.0.branch.lock().unwrap() = Some(self.point.branch.clone());
         if let Err(e) = self.history.publish(&mut self.disk, &self.point) {
             *self.history.0.pending.lock().unwrap() = Some(self.point);
             return Err(e);
