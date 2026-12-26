@@ -58,7 +58,7 @@ pub(super) fn wait(c: &mut Child) -> ExitStatus {
         if let Some(status) = c.try_wait().unwrap() {
             return status;
         }
-        if start.elapsed() > Duration::from_secs(15) {
+        if start.elapsed() > Duration::from_secs(90) {
             let _ = c.kill();
             panic!("子の終了待ち");
         }
@@ -88,14 +88,25 @@ fn worker() {
         return;
     }
     if action == "write" {
-        h.open(&raw("開始"), None).unwrap();
+        // もう一方が続けて書く間は Busy になりうるので、間を置いてやり直す。
+        let retry = |f: &dyn Fn() -> Result<()>| {
+            let start = Instant::now();
+            loop {
+                match f() {
+                    Err(Error::Busy(..)) if start.elapsed() < Duration::from_secs(60) => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    r => break r.unwrap(),
+                }
+            }
+        };
+        retry(&|| h.open(&raw("開始"), None).map(|_| ()));
         for i in 0..8 {
-            h.save(
-                &raw(&format!("{n}-{i}")),
-                Reason::Named,
-                Some(format!("{n}-{i}")),
-            )
-            .unwrap();
+            let name = format!("{n}-{i}");
+            retry(&|| {
+                h.save(&raw(&name), Reason::Named, Some(name.clone()))
+                    .map(|_| ())
+            });
         }
         return;
     }
@@ -202,8 +213,9 @@ fn concurrent_processes() {
     h.open(&raw("開始"), None).unwrap();
     let mut a = child(&dir.0, "write", 1).spawn().unwrap();
     let mut b = child(&dir.0, "write", 2).spawn().unwrap();
-    assert!(wait(&mut a).success());
-    assert!(wait(&mut b).success());
+    // 片方の失敗で、動いているもう片方のフォルダを消さない。
+    let status = [wait(&mut a), wait(&mut b)];
+    assert!(status.iter().all(ExitStatus::success));
     let mut r = h.reader().unwrap();
     let mut labels = BTreeSet::new();
     for entry in r.list() {
@@ -605,6 +617,50 @@ fn branch_crashes() {
             }
             assert!(n < 150);
         }
+    }
+}
+
+#[test]
+fn lost_fork_then_old_edit() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("開始"), None).unwrap();
+    let p = h
+        .prepare_fork(&raw("開始"), None, None, "別".into())
+        .unwrap();
+    let (text, second) = (p.state.clone(), p.restored.after.clone());
+    // ツールの確定の直後に落ち、履歴を知らない版で編集した形。
+    drop(p);
+    let h = history(&dir.0);
+    let choice = h.open(&raw("編集"), Some(&text)).unwrap();
+    assert_eq!(choice, Choice::Recorded);
+    assert_eq!(h.branch().as_ref(), Some(&second));
+    let mut r = h.reader().unwrap();
+    let branches = r.branches();
+    let fork = branches.iter().find(|b| b.id == second).unwrap();
+    assert_eq!(fork.name.as_deref(), Some("別"));
+    assert_eq!(r.read(&second, None).unwrap(), raw("開始"));
+    assert_eq!(r.read(&fork.last, None).unwrap(), raw("編集"));
+}
+
+#[test]
+fn deferred_stays_in_its_branch() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("開始"), None).unwrap();
+    let first = h.branch().unwrap();
+    let p = h
+        .prepare_fork(&raw("開始"), None, None, "別".into())
+        .unwrap();
+    let second = p.restored.after.clone();
+    busy(h.auto(&raw("後回し")));
+    p.done().unwrap();
+    h.save(&raw("次"), Reason::Auto, None).unwrap();
+    assert_eq!(h.branch().as_ref(), Some(&second));
+    let mut r = h.reader().unwrap();
+    for (id, text) in [(first, "後回し"), (second, "次")] {
+        let last = r.branches().into_iter().find(|b| b.id == id).unwrap().last;
+        assert_eq!(r.read(&last, None).unwrap(), raw(text));
     }
 }
 

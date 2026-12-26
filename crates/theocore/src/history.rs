@@ -120,7 +120,8 @@ struct Session {
     options: Options,
     branch: Mutex<Option<String>>,
     pending: Mutex<Option<Point>>,
-    deferred: Mutex<Option<Files>>,
+    /// 記録できなかった形と、そのときの案。
+    deferred: Mutex<Option<(Option<String>, Files)>>,
 }
 
 /// 保存とは独立した読み取り用の写し。
@@ -235,7 +236,6 @@ impl History {
             && p.id == p.branch
             && serial(&p.id).is_some()
             && Some(&p.id) == recorded
-            && p.files == current
             && !d.catalog.points.iter().any(|q| q.id == p.id)
             && d.catalog
                 .points
@@ -336,7 +336,7 @@ impl History {
     pub fn auto(&self, raw: &Files) -> Result<String> {
         let result = self.capture(raw, Reason::Auto, None, true);
         if matches!(result, Err(Error::Busy(..))) {
-            *self.0.deferred.lock().unwrap() = Some(raw.clone());
+            *self.0.deferred.lock().unwrap() = Some((self.branch(), raw.clone()));
         }
         result
     }
@@ -346,10 +346,16 @@ impl History {
     }
     fn flush_deferred(&self, d: &mut Disk) -> Result<()> {
         let deferred = self.0.deferred.lock().unwrap().take();
-        if let Some(previous) = deferred
-            && let Err(e) = self.record(d, &previous, Reason::Auto, None)
+        if let Some((branch, raw)) = deferred
+            && let Err(e) = self.record_in(
+                d,
+                branch.clone().or_else(|| self.branch()),
+                &raw,
+                Reason::Auto,
+                None,
+            )
         {
-            self.0.deferred.lock().unwrap().get_or_insert(previous);
+            self.0.deferred.lock().unwrap().get_or_insert((branch, raw));
             return Err(e);
         }
         Ok(())
@@ -492,6 +498,16 @@ impl History {
         reason: Reason,
         name: Option<String>,
     ) -> Result<String> {
+        self.record_in(d, self.branch(), raw, reason, name)
+    }
+    fn record_in(
+        &self,
+        d: &mut Disk,
+        mut branch: Option<String>,
+        raw: &Files,
+        reason: Reason,
+        name: Option<String>,
+    ) -> Result<String> {
         d.writable()?;
         let dir = &self.0.dir;
         if d.catalog.points.is_empty() {
@@ -504,7 +520,6 @@ impl History {
             *self.0.pending.lock().unwrap() = None;
         }
         let now = (self.0.options.now)();
-        let mut branch = self.branch();
         if branch.is_none() {
             branch = d.catalog.points.last().map(|p| p.branch.clone());
             *self.0.branch.lock().unwrap() = branch.clone();
@@ -541,7 +556,7 @@ impl History {
                 files,
             };
             let result = self.publish(d, &p);
-            if result.is_ok() || d.catalog.points.iter().any(|q| q.id == id) {
+            if branch.is_none() && (result.is_ok() || d.catalog.points.iter().any(|q| q.id == id)) {
                 *self.0.branch.lock().unwrap() = Some(p.branch)
             }
             result?;
