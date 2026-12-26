@@ -56,7 +56,13 @@ function Wait-For([scriptblock]$ok, $seconds = 240) {
     while (-not (& $ok)) { if ($c.Elapsed.TotalSeconds -gt $seconds) { return $false }; Start-Sleep -Milliseconds 200 }
     $true
 }
-function Lines { if (Test-Path $log) { @([IO.File]::ReadAllLines($log)) } else { @() } }
+# 子が書いている間も読める形で開く。
+function Lines {
+    if (-not (Test-Path $log)) { return @() }
+    $f = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite, Delete')
+    $r = New-Object IO.StreamReader $f, $utf8
+    try { @($r.ReadToEnd() -split "`r`n" | Where-Object { $_ }) } finally { $r.Dispose() }
+}
 function Names { @(Lines | ForEach-Object { ($_ -split ' ')[0] }) }
 function Tickets { @(Get-ChildItem (Join-Path $root 'state') -Filter *.json -ErrorAction SilentlyContinue).Count }
 function Launch($options, $command) {
