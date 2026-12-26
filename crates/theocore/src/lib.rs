@@ -3,5 +3,7 @@
 mod name;
 #[cfg(feature = "store")]
 pub mod store;
+#[cfg(all(unix, any(feature = "store", feature = "works")))]
+mod sync;
 #[cfg(feature = "works")]
 pub mod works;

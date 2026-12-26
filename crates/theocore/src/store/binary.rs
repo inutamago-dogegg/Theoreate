@@ -53,6 +53,11 @@ pub fn replace_file(path: &Path, expected: Option<&[u8]>, new: &[u8]) -> Result<
     } else {
         fs::rename(&tmp.0, path).at(path)?;
     }
+    #[cfg(unix)]
+    {
+        drop(tmp);
+        sync::directory(dir).at(dir)?;
+    }
     step()
 }
 fn publish(
@@ -134,7 +139,7 @@ impl Store {
             return Err(Error::Invalid(ext.into()));
         }
         let folder = self.blob_dir(dir)?;
-        fs::create_dir_all(&folder).at(&folder)?;
+        ensure_dir(&folder)?;
         let (tmp, id) = staged(&folder, |f| hash(&mut reader, f))?;
         let name = format!("{id}.{ext}");
         let _lock = self.acquire()?;
@@ -146,6 +151,8 @@ impl Store {
             }
         } else {
             fs::rename(&tmp.0, &dest).at(&dest)?;
+            #[cfg(unix)]
+            sync::directory(&folder).at(&folder)?;
         }
         step()?;
         Ok(name)

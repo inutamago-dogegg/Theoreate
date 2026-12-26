@@ -212,7 +212,10 @@ pub fn save_settings<T: Serialize>(file: &Path, value: &T) -> io::Result<()> {
         .and_then(|()| fs::rename(&tmp, file))
         .inspect_err(|_| {
             let _ = fs::remove_file(tmp);
-        })
+        })?;
+    #[cfg(unix)]
+    crate::sync::directory(file.parent().unwrap_or(Path::new("")))?;
+    Ok(())
 }
 fn checked(path: &Path) -> io::Result<fs::Metadata> {
     let m = path.symlink_metadata()?;

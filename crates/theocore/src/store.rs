@@ -1,4 +1,6 @@
 //! 作品の文字ファイルをまとめて確定し、開くときに未完了の保存を続ける。
+#[cfg(unix)]
+use crate::sync;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
@@ -104,7 +106,7 @@ impl<T> At<T> for io::Result<T> {
     }
 }
 
-type Hook = Box<dyn FnMut(&Files, &Files) -> Result<()> + Send>;
+type Hook = Box<dyn FnMut(&Files) -> Result<()> + Send>;
 /// 作品を開いた時点の原文と、再出力した場合の基準。
 pub struct Store {
     root: PathBuf,
@@ -113,6 +115,9 @@ pub struct Store {
     canonical: Files,
     pending: Option<(Patch, Files)>,
     hook: Option<Hook>,
+    queued: bool,
+    notify: bool,
+    displaced: Option<Files>,
     #[cfg(any(test, feature = "fault"))]
     step: Option<Box<dyn FnMut(usize) -> io::Result<()> + Send>>,
     warning: Option<Error>,
@@ -127,6 +132,9 @@ impl Store {
             canonical: Files::new(),
             pending: None,
             hook: None,
+            queued: false,
+            notify: false,
+            displaced: None,
             #[cfg(any(test, feature = "fault"))]
             step: None,
             warning: None,
@@ -140,7 +148,7 @@ impl Store {
     /// 新しい作品の初回保存を行う。
     pub fn create(root: &Path, layout: Layout, initial: Files) -> Result<Self> {
         let mut s = Self::empty(root, layout)?;
-        fs::create_dir_all(root).at(root)?;
+        ensure_dir(root)?;
         s.save(initial)?;
         Ok(s)
     }
@@ -164,8 +172,9 @@ impl Store {
     pub fn canonical(&self) -> &Files {
         &self.canonical
     }
-    /// 別の保存が割り込まないようロック中に前後の原文を渡す。再入は不可。
-    pub fn on_commit(&mut self, f: impl FnMut(&Files, &Files) -> Result<()> + Send + 'static) {
+    /// Writer は返事の後に直近の確定原文をまとめて通知する。単独では保存処理の最後に呼ぶ。
+    /// 別プロセスが書いても手元の原文は変わらないため、作品のロックは持たない。
+    pub fn on_commit(&mut self, f: impl FnMut(&Files) -> Result<()> + Send + 'static) {
         self.hook = Some(Box::new(f));
     }
     /// 保存ごとに1から数えた段階を通知する。3は確定直後。失敗時は保存を中断する。
@@ -178,7 +187,6 @@ impl Store {
         self.warning.take()
     }
     fn finish(&mut self, patch: Patch, next: Files) {
-        let before = self.hook.as_ref().map(|_| self.raw.clone());
         for (k, v) in patch {
             if let Some(v) = v {
                 self.raw.insert(k, v);
@@ -187,11 +195,28 @@ impl Store {
             }
         }
         self.canonical = next;
-        if let (Some(f), Some(old)) = (&mut self.hook, before)
-            && let Err(e) = f(&old, &self.raw)
-        {
-            self.warning = Some(e);
+        self.displaced = None;
+        self.notify = self.hook.is_some();
+    }
+    fn flush_hook(&mut self) {
+        if !std::mem::take(&mut self.notify) {
+            return;
         }
+        let old = self.displaced.take();
+        let raw = old.as_ref().unwrap_or(&self.raw);
+        if let Some(f) = &mut self.hook {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(raw)));
+            if let Err(e) = result.unwrap_or(Err(Error::Stopped)) {
+                self.warning = Some(e);
+            }
+        }
+    }
+    fn run<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let result = work(self);
+        if !self.queued {
+            self.flush_hook();
+        }
+        result
     }
     fn resume(&mut self) -> Result<File> {
         let lock = self.lock()?;
@@ -202,6 +227,9 @@ impl Store {
     }
     /// 基準から変わったファイルだけをまとめて保存する。
     pub fn save(&mut self, next: Files) -> Result<()> {
+        self.run(|s| s.save_locked(next))
+    }
+    fn save_locked(&mut self, next: Files) -> Result<()> {
         let _lock = self.resume()?;
         let mut patch = Patch::new();
         // 両方とも名前順なので、変更のないカードを一枚ずつ検索し直さない。
@@ -258,6 +286,12 @@ impl Store {
         &mut self,
         names: impl IntoIterator<Item = &'a str>,
     ) -> Result<(Files, Vec<String>)> {
+        self.run(|s| s.refresh_locked(names))
+    }
+    fn refresh_locked<'a>(
+        &mut self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(Files, Vec<String>)> {
         let _lock = self.resume()?;
         let mut disk = self.raw.clone();
         let mut changed = Vec::new();
@@ -283,7 +317,10 @@ impl Store {
         for files in [&raw, &canonical] {
             self.validate(files)?;
         }
-        self.raw = raw;
+        let old = std::mem::replace(&mut self.raw, raw);
+        if self.notify && self.displaced.is_none() {
+            self.displaced = Some(old);
+        }
         self.canonical = canonical;
         Ok(())
     }

@@ -56,6 +56,18 @@ fn remove(p: &Path) -> Result<()> {
         r => r.at(p),
     }
 }
+pub(super) fn ensure_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if !dir.as_os_str().is_empty()
+        && !dir.try_exists().at(dir)?
+        && let Some(parent) = dir.parent()
+    {
+        ensure_dir(parent)?;
+        fs::create_dir_all(dir).at(dir)?;
+        return sync::directory(parent).at(parent);
+    }
+    fs::create_dir_all(dir).at(dir)
+}
 fn stage(tmp: &Path, data: &str) -> Result<()> {
     let mut file = File::create_new(tmp).at(tmp)?;
     file.write_all(data.as_bytes()).at(tmp)?;
@@ -109,7 +121,7 @@ impl Store {
         }
         let dir = self.root.join(self.layout.workspace);
         if local(&dir)?.is_none() {
-            fs::create_dir_all(&dir).at(&dir)?;
+            ensure_dir(&dir)?;
         }
         let p = dir.join("lock");
         local(&p)?;
@@ -158,7 +170,7 @@ impl Store {
         for d in self.layout.dirs {
             let dir = self.path(d)?;
             if !dir.is_dir() {
-                fs::create_dir_all(&dir).at(&dir)?;
+                ensure_dir(&dir)?;
             }
         }
         let tmp = self.root.join(self.internal("staging"));
@@ -166,6 +178,8 @@ impl Store {
             remove(&tmp)?;
         }
         if let Some(p) = patch {
+            #[cfg(unix)]
+            sync_parents(&self.root, &p, &path)?;
             Self::replay(&self.root, &p, &tmp, &path, || Ok(()))?;
         }
         Ok(file)
@@ -193,6 +207,8 @@ impl Store {
         step()?;
         fs::rename(&tmp, &log).at(&log)?;
         *committed = true;
+        #[cfg(unix)]
+        sync_parents(&self.root, p, &log)?;
         step()?;
         Self::replay(&self.root, p, &tmp, &log, step)
     }
@@ -214,6 +230,8 @@ impl Store {
             }
             step()?;
         }
+        #[cfg(unix)]
+        sync_parents(root, p, log)?;
         remove(log)?;
         step()
     }
@@ -233,7 +251,7 @@ impl Store {
         s.backup()?.ok_or_else(|| Error::Corrupt(s.previous_name()))
     }
     /// 控えと現行の先頭を検証し、ツールが指定した現行名と控えを入れ替える。
-    /// 作品直下の名前は壊れた場合も含めて渡す。指定フォルダは全て退避する。
+    /// 戻り値は作品から外す名前。扱うファイルは、控えになくても全て退避する。
     pub fn restore(
         root: &Path,
         layout: Layout,
@@ -263,7 +281,11 @@ impl Store {
         let archive = loop {
             let dir = root.join(s.internal(&format!("damaged-{index}")));
             match fs::create_dir(&dir) {
-                Ok(()) => break dir,
+                Ok(()) => {
+                    #[cfg(unix)]
+                    sync::directory(dir.parent().unwrap()).at(&dir)?;
+                    break dir;
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => index += 1,
                 Err(e) => return Err(e).at(&dir),
             }
@@ -271,11 +293,22 @@ impl Store {
         for d in layout.dirs {
             copy_tree(&root.join(d), &archive.join(d))?;
         }
-        for k in patch.keys() {
+        // 控えにない追加ファイルも、作品に残したまま退避先へ写す。
+        let mut saved: BTreeSet<String> = patch.keys().cloned().collect();
+        for entry in fs::read_dir(root).at(root)? {
+            let e = entry.at(root)?;
+            if let Ok(n) = e.file_name().into_string()
+                && s.name(&n).is_ok()
+                && e.file_type().at(root)?.is_file()
+            {
+                saved.insert(n);
+            }
+        }
+        for k in &saved {
             let src = root.join(k);
             let dst = archive.join(k);
             if local(&src)?.is_some() && !dst.try_exists().at(&dst)? {
-                fs::create_dir_all(dst.parent().unwrap()).at(&dst)?;
+                ensure_dir(dst.parent().unwrap())?;
                 fs::copy(src, &dst).at(&dst)?;
             }
         }
@@ -284,7 +317,7 @@ impl Store {
     }
 }
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst).at(dst)?;
+    ensure_dir(dst)?;
     for entry in fs::read_dir(src).at(src)? {
         let e = entry.at(src)?;
         let p = e.path();
@@ -294,6 +327,23 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
                 copy_tree(&p, &d)?;
             } else if m.is_file() {
                 fs::copy(&p, &d).at(&d)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parents(root: &Path, patch: &Patch, log: &Path) -> Result<()> {
+    let workspace = log.parent().unwrap();
+    sync::directory(workspace).at(workspace)?;
+    let mut seen = HashSet::from([workspace.to_owned()]);
+    for (name, value) in patch {
+        let parent = root.join(Path::new(name).parent().unwrap());
+        if seen.insert(parent.clone()) {
+            match sync::directory(&parent) {
+                Err(e) if value.is_none() && e.kind() == io::ErrorKind::NotFound => (),
+                result => result.at(&parent)?,
             }
         }
     }

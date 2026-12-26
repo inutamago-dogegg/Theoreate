@@ -40,7 +40,12 @@ pub const L: Layout = Layout {
     accepts: |n| {
         matches!(
             n,
-            "project.json" | "graph.json" | ".theopuzzle/view.json" | "extra.json" | "second.json"
+            "project.json"
+                | "graph.json"
+                | ".theopuzzle/view.json"
+                | "extra.json"
+                | "second.json"
+                | "third.json"
         ) || n.starts_with("cards/")
     },
     ephemeral: |n| n == ".theopuzzle/view.json",
@@ -66,6 +71,7 @@ pub fn open(p: &Path) -> Result<Store> {
             ".theopuzzle/view.json",
             "extra.json",
             "second.json",
+            "third.json",
         ] {
             if let Some(v) = read(n)? {
                 f.insert(n.into(), v);

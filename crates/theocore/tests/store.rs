@@ -84,13 +84,24 @@ fn recovery() {
     assert_eq!(fs::read(dir.join("cards/1")).unwrap(), [255, 254]);
     assert_eq!(open(&p).unwrap().raw(), &data(false));
     assert!(!p.join("cards/3").exists());
+    fs::write(p.join("third.json"), "控えにない").unwrap();
+    let dir = Store::restore(&p, L, |_, _| Ok(vec![])).unwrap();
+    for at in [&*p, &dir] {
+        assert_eq!(
+            fs::read_to_string(at.join("third.json")).unwrap(),
+            "控えにない"
+        );
+    }
 }
 #[test]
 fn history_and_writer() {
     let p = Folder::new();
     let mut s = Store::create(&p, L, data(false)).unwrap();
-    s.on_commit(|a, b| {
-        assert_eq!(a, &data(false));
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    s.on_commit(move |b| {
+        entered.send(()).unwrap();
+        blocked.recv().unwrap();
         assert_eq!(b, &data(true));
         Err(Error::Corrupt("history".into()))
     });
@@ -106,7 +117,11 @@ fn history_and_writer() {
     assert!(saved.poll().unwrap().is_none());
     tx.send(()).unwrap();
     job.wait().unwrap();
-    saved.wait().unwrap();
+    started
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(saved.poll().unwrap(), Some(()));
+    release.send(()).unwrap();
     assert!(matches!(
         w.submit(|s| Ok(s.take_warning())).unwrap().wait().unwrap(),
         Some(Error::Corrupt(_))
@@ -348,4 +363,87 @@ fn fault_resets_and_preserves_os_error() {
         assert_eq!(cause.kind(), io::Error::from_raw_os_error(5).kind());
         assert_eq!(open(&p).unwrap().raw(), &data(after));
     }
+}
+
+#[test]
+fn coalesce_and_close() {
+    let p = Folder::new();
+    let mut s = Store::create(&p, L, data(false)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    s.on_commit(move |raw| {
+        tx.send((raw[L.head].clone(), raw as *const Files as usize))
+            .unwrap();
+        Err(Error::Corrupt("history".into()))
+    });
+    let w = Writer::start(s).unwrap();
+    let (go, gate) = mpsc::channel();
+    let first = w
+        .submit(move |s| {
+            gate.recv().unwrap();
+            s.save(data(true))
+        })
+        .unwrap();
+    let second = w.save(data(false)).unwrap();
+    let read = w.submit(|s| Ok(s.raw() as *const Files as usize)).unwrap();
+    go.send(()).unwrap();
+    first.wait().unwrap();
+    second.wait().unwrap();
+    let address = read.wait().unwrap();
+    assert!(matches!(w.close(), Err(Error::Corrupt(_))));
+    assert_eq!(rx.into_iter().collect::<Vec<_>>(), [("前".into(), address)]);
+}
+
+#[test]
+fn busy_queue_and_drop() {
+    let p = Folder::new();
+    let mut s = Store::create(&p, L, data(false)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    s.on_commit(move |_| {
+        tx.send(()).unwrap();
+        Ok(())
+    });
+    let w = Writer::start(s).unwrap();
+    let (go, gate) = mpsc::channel();
+    let first = w
+        .submit(move |s| {
+            gate.recv().unwrap();
+            s.save(data(true))
+        })
+        .unwrap();
+    for _ in 0..100 {
+        drop(w.submit(|_| Ok(())).unwrap());
+    }
+    let last = w
+        .submit(move |s| {
+            rx.try_recv().unwrap();
+            s.save(data(true))?;
+            s.save(data(false))?;
+            Ok(rx)
+        })
+        .unwrap();
+    drop(w);
+    go.send(()).unwrap();
+    first.wait().unwrap();
+    assert_eq!(last.wait().unwrap().into_iter().count(), 1);
+}
+
+#[test]
+fn unchanged_save_is_silent() {
+    let p = Folder::new();
+    let mut s = Store::create(&p, L, data(false)).unwrap();
+    s.on_commit(|_| Err(Error::Stopped));
+    let w = Writer::start(s).unwrap();
+    w.save(data(false)).unwrap().wait().unwrap();
+    w.close().unwrap();
+}
+
+#[test]
+fn hook_panic_is_a_warning() {
+    let p = Folder::new();
+    let mut s = Store::create(&p, L, data(false)).unwrap();
+    s.on_commit(|_| panic!("履歴"));
+    let w = Writer::start(s).unwrap();
+    w.save(data(true)).unwrap().wait().unwrap();
+    assert!(matches!(w.close(), Err(Error::Stopped)));
+    assert_eq!(open(&p).unwrap().raw(), &data(true));
 }

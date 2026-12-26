@@ -49,7 +49,8 @@ fn child() {
     );
     match std::env::var("THEO_STORE_ACTION").unwrap().as_str() {
         "save" => s.save(data(true)).unwrap(),
-        "extra" => s.save(extra()).unwrap(),
+        "extra1" => s.save(extra(1)).unwrap(),
+        "extra2" => s.save(extra(2)).unwrap(),
         "blob" => {
             s.put_blob("bin", &b"abc"[..], "bin").unwrap();
         }
@@ -78,29 +79,39 @@ fn kill(p: &Path, action: &str, n: usize) {
     }
     assert!(!c.wait().unwrap().success() && found, "{action} {n}");
 }
-fn extra() -> Files {
+fn extra(count: usize) -> Files {
     let mut f = data(true);
-    f.insert("second.json".into(), "{}".into());
+    for name in ["second.json", "third.json"].iter().take(count) {
+        f.insert((*name).into(), "{}".into());
+    }
     f
 }
-#[test]
-fn extended() {
-    for n in 1..=19 {
+fn extended(count: usize, steps: usize) {
+    let (before, after) = (data(false), extra(count));
+    for n in 1..=steps {
         let p = Folder::new();
         Store::create(&p, L, data(false)).unwrap();
-        kill(&p, "extra", n);
+        kill(&p, &format!("extra{count}"), n);
         assert_eq!(
             open(&p).unwrap().raw(),
-            &if n >= 3 { extra() } else { data(false) }
+            if n >= 3 { &after } else { &before }
         );
         let q = Folder::new();
         let mut s = Store::create(&q, L, data(false)).unwrap();
         watch(&mut s, n);
-        assert!(matches!(s.save(extra()), Err(Error::Full(..))));
+        assert!(matches!(s.save(after.clone()), Err(Error::Full(..))));
         inject(0);
-        s.save(extra()).unwrap();
-        assert_eq!(open(&q).unwrap().raw(), &extra());
+        s.save(after.clone()).unwrap();
+        assert_eq!(open(&q).unwrap().raw(), &after);
     }
+}
+#[test]
+fn one_extra_file() {
+    extended(1, 19);
+}
+#[test]
+fn two_extra_files() {
+    extended(2, 21);
 }
 #[test]
 fn killed() {
@@ -136,16 +147,13 @@ fn retry() {
 }
 #[test]
 fn counts() {
-    for second in [false, true] {
+    for count in 0..=2 {
         let p = Folder::new();
         let mut s = Store::create(&p, L, data(false)).unwrap();
-        let mut f = data(true);
-        if second {
-            f.insert("second.json".into(), "{}".into());
-        }
+        let f = extra(count);
         watch(&mut s, 0);
         s.save(f).unwrap();
-        assert_eq!(COUNT.get(), if second { 19 } else { 17 });
+        assert_eq!(COUNT.get(), 17 + 2 * count);
     }
 }
 #[test]
