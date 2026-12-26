@@ -20,6 +20,13 @@ pub(super) fn hex(bytes: impl IntoIterator<Item = u8>) -> String {
     out
 }
 
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn mark(hashes: &Files) -> String {
     let mut hash = Sha256::new();
     for (name, digest) in hashes {
@@ -175,6 +182,14 @@ impl State {
             requests: Vec::new(),
             forgotten: None,
             extra: BTreeMap::new(),
+        }
+    }
+
+    /// 記録がなかった所から始める。失われた番号を「確定していない」と答えないよう、今より前は分からないとする。
+    fn fresh() -> Self {
+        Self {
+            forgotten: Some(now()),
+            ..Self::empty()
         }
     }
 
@@ -382,7 +397,7 @@ impl Store {
             let mut files = self.raw.clone();
             files.insert(
                 name.clone(),
-                optional(&path)?.unwrap_or_else(|| json(&State::empty())),
+                optional(&path)?.unwrap_or_else(|| json(&State::fresh())),
             );
             patch.insert(prev, Some(json(&files)));
         }
@@ -402,7 +417,7 @@ impl Store {
     ) -> Result<Confirmation> {
         self.run(|s| {
             let _lock = s.resume()?;
-            let mut state = s.read_state()?.unwrap_or_else(State::empty);
+            let mut state = s.read_state()?.unwrap_or_else(State::fresh);
             if let Some(r) = state.find(id) {
                 return if r.body == body {
                     Ok(r.confirmation())
@@ -417,10 +432,7 @@ impl Store {
             let mut patch = s.changes(&next)?;
             s.check_disk(&patch)?;
             apply(&mut hashes, s.layout, &patch);
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
+            let now = now();
             let record = Record {
                 id: id.into(),
                 time: time.unwrap_or(now),
