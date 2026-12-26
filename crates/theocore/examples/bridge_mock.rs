@@ -37,6 +37,13 @@ impl<const GRID: bool> Tool for Mock<GRID> {
                 description: "作品と版を読む".into(),
                 input: json!({"type":"object","properties":{}}),
                 kind: Kind::Read,
+                timeout: if flag("--long-read") {
+                    Some(Duration::from_secs(9))
+                } else if flag("--short") {
+                    Some(Duration::from_millis(100))
+                } else {
+                    None
+                },
                 undoable: false,
                 destructive: false,
             },
@@ -50,6 +57,7 @@ impl<const GRID: bool> Tool for Mock<GRID> {
                 .into(),
                 input: json!({"type":"object","properties":{"value":{"type":if GRID{"integer"}else{"string"}}},"required":["value"]}),
                 kind: Kind::Change,
+                timeout: flag("--short").then(|| Duration::from_millis(100)),
                 undoable: true,
                 destructive: false,
             },
@@ -88,6 +96,11 @@ impl<const GRID: bool> Tool for Mock<GRID> {
         &self.state.journal
     }
     fn read(&self, _: &Call) -> Result<Value> {
+        if flag("--long-read") {
+            std::thread::sleep(Duration::from_millis(5200));
+        } else if flag("--short") {
+            std::thread::sleep(Duration::from_millis(300));
+        }
         Ok(
             json!({"base":self.state.revision.to_string(),"data":self.state.data,"pid":std::process::id()}),
         )
@@ -163,7 +176,15 @@ fn run<T: Tool>() -> Result<()> {
         .filter(|a| {
             !matches!(
                 a.as_str(),
-                "--grid" | "--diff" | "--deny" | "--before" | "--after" | "--slow"
+                "--grid"
+                    | "--diff"
+                    | "--deny"
+                    | "--before"
+                    | "--after"
+                    | "--slow"
+                    | "--short"
+                    | "--long-read"
+                    | "--paused"
             )
         })
         .collect();
@@ -174,11 +195,17 @@ fn run<T: Tool>() -> Result<()> {
         && cmd == "serve"
     {
         let path = Path::new(dir);
-        let owner = Owner::acquire(path, Duration::from_secs(5))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owner = Owner::acquire_with_wake(path, Duration::from_secs(5), move || {
+            let _ = tx.send(());
+        })?;
         let mut tool = T::open(path)?;
         println!("ready");
-        for _ in 0..600 {
-            owner.poll(&mut tool, Duration::from_millis(100));
+        if flag("--paused") {
+            std::thread::sleep(Duration::from_secs(6));
+        }
+        while rx.recv_timeout(Duration::from_secs(60)).is_ok() {
+            owner.poll(&mut tool, Duration::ZERO);
         }
         return Ok(());
     }
