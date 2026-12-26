@@ -296,6 +296,69 @@ fn saved_request_and_ignored_view() {
     assert_eq!(r.read(&id, None).unwrap(), raw("本文"));
 }
 #[test]
+fn prune_around_damage() {
+    for damage in ["point", "branch", "pack"] {
+        let dir = Temp::new();
+        let h = history(&dir.0);
+        h.open(&raw("開始"), None).unwrap();
+        let ids: Vec<_> = (0..9)
+            .map(|i| h.save(&raw(&i.to_string()), Reason::Auto, None).unwrap())
+            .collect();
+        let path = &h.0.dir;
+        let point = path.join(format!("{}.point", ids[4]));
+        let pack = path.join(format!("{}.pack", ids[4]));
+        if damage == "point" {
+            fs::write(&point, b"?").unwrap();
+        } else {
+            let mut p: Point = decode(&point, "point").unwrap();
+            p.parent = Some(ids[1].clone());
+            if damage == "branch" {
+                p.branch = "?".into();
+            } else {
+                fs::remove_file(&pack).unwrap();
+            }
+            fs::write(&point, encode("point", &p)).unwrap();
+        }
+        let unknown = path.join("unknown.point");
+        fs::write(&unknown, b"?").unwrap();
+        let snapshot = || {
+            [&point, &pack, &unknown].map(|file| {
+                file.try_exists().unwrap().then(|| {
+                    (
+                        fs::read(file).unwrap(),
+                        fs::metadata(file).unwrap().modified().unwrap(),
+                    )
+                })
+            })
+        };
+        let before = snapshot();
+        let later = History::new(
+            path,
+            |_| false,
+            Options {
+                interval: 0,
+                now: Arc::new(|| 40 * 86_400_000),
+            },
+        );
+        assert!(later.prune(0).unwrap() > 0);
+        assert_eq!(snapshot(), before);
+        let mut reader = later.reader().unwrap();
+        for i in [3, 5] {
+            assert_eq!(reader.read(&ids[i], None).unwrap(), raw(&i.to_string()));
+        }
+        if damage != "point" {
+            assert_eq!(reader.read(&ids[1], None).unwrap(), raw("1"));
+        }
+        assert!(matches!(reader.read(&ids[4], None), Err(Error::Corrupt(_))));
+        assert!(matches!(later.compact(), Err(Error::Corrupt(_))));
+        assert!(matches!(
+            later.used_blobs(|_| Ok(BTreeSet::new())),
+            Err(Error::Corrupt(_))
+        ));
+    }
+}
+
+#[test]
 fn imported_points_prune_by_time() {
     let dir = Temp::new();
     let h = history(&dir.0);

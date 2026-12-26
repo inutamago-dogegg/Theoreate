@@ -109,6 +109,7 @@ pub(super) struct Disk {
     pub warning: Option<Error>,
     pub newer: Option<String>,
     pub damaged_labels: bool,
+    pub broken_parents: BTreeSet<String>,
     pub rebuilt: bool,
     cache: VecDeque<(String, Arc<Files>)>,
 }
@@ -187,6 +188,7 @@ impl Disk {
             let result = if kind == "point" {
                 decode::<Point>(&path, kind).and_then(|p| {
                     if p.id != id || serial(&p.branch).is_none() {
+                        d.broken_parents.extend(p.parent);
                         return Err(Error::Corrupt(name.clone()));
                     }
                     d.catalog.points.push(p);

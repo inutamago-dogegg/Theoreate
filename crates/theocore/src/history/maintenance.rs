@@ -5,9 +5,18 @@ const DAY: u64 = 24 * HOUR;
 
 /// 時点から間引く番号を選ぶ。地域のずれは UTC からの分数。
 pub fn discard(points: &[Point], labels: &Files, now: u64, offset: i32) -> BTreeSet<String> {
+    discard_except(points, labels, now, offset, BTreeSet::new())
+}
+
+fn discard_except<'a>(
+    points: &'a [Point],
+    labels: &Files,
+    now: u64,
+    offset: i32,
+    mut protected: BTreeSet<&'a String>,
+) -> BTreeSet<String> {
     let mut sorted: Vec<_> = points.iter().collect();
     sorted.sort_by(|a, b| chronological(a, b));
-    let mut protected = BTreeSet::new();
     let mut heads = BTreeMap::new();
     for &p in &sorted {
         heads.insert(&p.branch, &p.id);
@@ -50,15 +59,42 @@ fn delete(dir: &Path, name: &str) -> Result<()> {
 }
 
 impl Disk {
+    fn missing_pack(&self, p: &Point) -> bool {
+        p.files
+            .values()
+            .any(|h| !self.catalog.packs.contains_key(h))
+    }
+
+    fn protect_damage(&self) -> BTreeSet<&String> {
+        let c = &self.catalog;
+        let mut damaged: BTreeSet<_> = c.broken.iter().collect();
+        let mut keep: BTreeSet<_> = self.broken_parents.iter().collect();
+        for p in &c.points {
+            if self.missing_pack(p) {
+                damaged.insert(&p.id);
+                keep.extend(p.parent.iter());
+            }
+        }
+        if !damaged.is_empty() {
+            // 取り込んだ時点は記録日時と番号の順が異なる。
+            let mut ids: Vec<_> = c.points.iter().map(|p| &p.id).chain(&c.broken).collect();
+            ids.sort_by(|a, b| order(a, b));
+            for pair in ids.windows(2) {
+                if damaged.contains(pair[0]) || damaged.contains(pair[1]) {
+                    keep.extend(pair.iter().copied());
+                }
+            }
+            keep.extend(damaged);
+        }
+        keep
+    }
+
     fn complete(&self) -> Result<()> {
         if let Some(id) = self.catalog.broken.first() {
             return Err(Error::Corrupt(id.clone()));
         }
         for p in &self.catalog.points {
-            if p.files
-                .values()
-                .any(|h| !self.catalog.packs.contains_key(h))
-            {
+            if self.missing_pack(p) {
                 return Err(Error::Corrupt(p.id.clone()));
             }
         }
@@ -72,15 +108,15 @@ impl History {
         let _lock = self.lock()?;
         let d = self.load(true)?;
         d.writable()?;
-        d.complete()?;
         if d.damaged_labels {
             return Err(Error::Corrupt("labels".into()));
         }
-        let ids = discard(
+        let ids = discard_except(
             &d.catalog.points,
             &d.labels.points,
             (self.0.options.now)(),
             offset,
+            d.protect_damage(),
         );
         let dir = &self.0.dir;
         let known = imports::read(dir);
