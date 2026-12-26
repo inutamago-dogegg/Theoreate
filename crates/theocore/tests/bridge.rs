@@ -147,17 +147,26 @@ fn crash() {
 fn concurrent() {
     for grid in [false, true] {
         let w = Work::new(grid);
+        let hold = w.path.join("hold");
+        fs::write(&hold, []).unwrap();
         let mut child = w
             .cmd("edit")
-            .args(["--slow", "--json", "-"])
+            .args(["--json", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         write!(child.stdin.take().unwrap(), "{}", w.change()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(160));
-        assert_eq!(w.status()["status"], "running");
-        let second = w.call("edit", &w.change(), 0);
+        let start = Instant::now();
+        while w.status()["status"] != "running" {
+            assert!(start.elapsed() < Duration::from_secs(30));
+        }
+        let second = std::thread::scope(|s| {
+            let second = s.spawn(|| w.call("edit", &w.change(), 0));
+            std::thread::sleep(Duration::from_millis(160));
+            fs::remove_file(&hold).unwrap();
+            second.join().unwrap()
+        });
         let o = child.wait_with_output().unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&o.stdout).unwrap(), second);
         assert_eq!(second["base"], "1");

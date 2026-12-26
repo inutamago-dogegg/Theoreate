@@ -1,0 +1,168 @@
+#![cfg(all(feature = "history", feature = "store"))]
+//! 1,000枚、100時点での時間と容量。手動で、ほかの試験とは分けて流す。
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use theocore::{
+    history::{Files, History, Options},
+    store::{Layout, Store, Writer},
+};
+const LAYOUT: Layout = Layout {
+    workspace: ".measure",
+    dirs: &["cards"],
+    head: "head.json",
+    accepts: |k| k == "head.json" || k.starts_with("cards/"),
+    ephemeral: |_| false,
+};
+struct Temp(PathBuf);
+impl Temp {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("履歴の計測 {} {name}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn edit(raw: &mut Files, i: usize) {
+    for j in 0..3 {
+        raw.insert(
+            format!("cards/{}.md", (i * 3 + j) % 1000),
+            format!("編集 {i} {j} {}", "い".repeat(100)),
+        );
+    }
+}
+fn every(interval: u64) -> Options {
+    Options {
+        interval,
+        ..Default::default()
+    }
+}
+fn show(name: &str, mut times: Vec<Duration>) {
+    times.sort();
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    println!(
+        "{name}: 中央 {:.1}ms 最大 {:.1}ms ({}回)",
+        ms(times[times.len() / 2]),
+        ms(times[times.len() - 1]),
+        times.len()
+    );
+}
+fn timed<T>(times: &mut Vec<Duration>, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let value = f();
+    times.push(start.elapsed());
+    value
+}
+
+#[test]
+#[ignore = "1,000枚、100時点の時間と容量を測る"]
+fn thousand_cards() {
+    let mut raw = Files::from([("head.json".into(), "{}".into())]);
+    for i in 0..1000 {
+        raw.insert(
+            format!("cards/{i}.md"),
+            format!("本文 {i} {}", "あ".repeat(100)),
+        );
+    }
+    let dir = Temp::new("一つのファイル");
+    let place = dir.0.join("history");
+    let h = History::new(&place, |_| false, every(0));
+    h.open(&raw, None).unwrap();
+    let mut auto = Vec::new();
+    for i in 1..100 {
+        edit(&mut raw, i);
+        timed(&mut auto, || h.auto(&raw)).unwrap();
+    }
+    show("自動の記録", auto);
+    let mut skipped = Vec::new();
+    let idle = History::new(&place, |_| false, every(600_000));
+    idle.open(&raw, None).unwrap();
+    for i in 0..20 {
+        edit(&mut raw, i);
+        timed(&mut skipped, || idle.auto(&raw)).unwrap();
+    }
+    show("間隔の中での自動の記録", skipped);
+    let mut sizes = [0u64; 3];
+    let mut count = [0; 3];
+    for e in fs::read_dir(&place).unwrap() {
+        let e = e.unwrap();
+        let n = match e.path().extension().and_then(|x| x.to_str()) {
+            Some("point") => 0,
+            Some("pack") => 1,
+            _ => 2,
+        };
+        sizes[n] += e.metadata().unwrap().len();
+        count[n] += 1;
+    }
+    println!(
+        "容量 {}KB 時点{}個 {}KB 束{}個 {}KB ほか{}個 {}KB",
+        sizes.iter().sum::<u64>() / 1024,
+        count[0],
+        sizes[0] / 1024,
+        count[1],
+        sizes[1] / 1024,
+        count[2],
+        sizes[2] / 1024
+    );
+    let mut list = Vec::new();
+    for _ in 0..10 {
+        timed(&mut list, || h.reader().unwrap().list());
+    }
+    show("一覧", list);
+    fs::rename(place.join("index"), place.join("index.off")).unwrap();
+    let mut rebuilt = Vec::new();
+    let points = timed(&mut rebuilt, || h.reader().unwrap().list());
+    fs::rename(place.join("index.off"), place.join("index")).unwrap();
+    show("写しがないときの一覧", rebuilt);
+    let mut card = Vec::new();
+    let mut whole = Vec::new();
+    let names = ["cards/500.md".to_string()].into();
+    for p in points.iter().step_by(10) {
+        timed(&mut card, || h.reader().unwrap().read(&p.id, Some(&names))).unwrap();
+        timed(&mut whole, || h.reader().unwrap().read(&p.id, None)).unwrap();
+    }
+    show("一枚を読む(一覧を開くのを含む)", card);
+    show("一時点の全部を読む", whole);
+    let (mut prepare, mut done) = (Vec::new(), Vec::new());
+    let mut text = None;
+    for p in points.iter().step_by(20) {
+        let next = timed(&mut prepare, || h.prepare(&raw, text.as_deref(), &p.id)).unwrap();
+        raw = next.restored.raw.clone();
+        text = Some(next.state.clone());
+        timed(&mut done, || next.done()).unwrap();
+    }
+    show("戻す用意", prepare);
+    show("済んだ", done);
+
+    for (name, interval) in [
+        ("履歴なし", None),
+        ("履歴あり(10分ごと)", Some(600_000)),
+        ("履歴あり(毎回)", Some(0)),
+    ] {
+        let dir = Temp::new(name);
+        let mut s = Store::create(&dir.0, LAYOUT, raw.clone()).unwrap();
+        if let Some(n) = interval {
+            s.history(every(n));
+            assert!(s.take_warning().is_none());
+        }
+        let w = Writer::start(s).unwrap();
+        let (mut one, mut second) = (Vec::new(), Vec::new());
+        for i in 0..30 {
+            std::thread::sleep(Duration::from_millis(400));
+            edit(&mut raw, i * 2);
+            timed(&mut one, || w.save(raw.clone()).unwrap().wait()).unwrap();
+            // 直後の保存は、前の自動の記録が終わるのを待つことがある。
+            edit(&mut raw, i * 2 + 1);
+            timed(&mut second, || w.save(raw.clone()).unwrap().wait()).unwrap();
+        }
+        w.close().unwrap();
+        show(&format!("{name} 保存"), one);
+        show(&format!("{name} 直後の保存"), second);
+    }
+}
