@@ -18,12 +18,13 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
 /// 断られた時だけ、前の物を退かしてから置く入れ替え。
 ///
 /// 退かした直後に落ちると、元の名前の物がない。記録、写し、控えのどれかから
-/// 必ず戻せる物だけに使う。`before` は退かす直前に呼ぶ。
+/// 必ず戻せる物だけに使う。`before` は初めて退かす直前に一度だけ呼ぶ。
 pub(crate) fn replace(
     from: &Path,
     to: &Path,
-    mut before: impl FnMut() -> io::Result<()>,
+    before: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut before = Some(before);
     patient(to, REPLACE, || {
         let result = once(from, to);
         #[cfg(windows)]
@@ -33,7 +34,9 @@ pub(crate) fn replace(
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_file() && !m.permissions().readonly())
         {
-            before()?;
+            if let Some(before) = before.take() {
+                before()?;
+            }
             if aside(from, to) {
                 return Ok(());
             }

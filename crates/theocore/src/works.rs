@@ -228,6 +228,9 @@ pub fn save_settings<T: Serialize>(file: &Path, value: &T) -> io::Result<()> {
         .and_then(|()| patient::replace(&tmp, file, || keep(file)))
         .inspect_err(|_| {
             let _ = fs::remove_file(tmp);
+            if file.exists() {
+                let _ = fs::remove_file(kept(file));
+            }
         })?;
     // 後で設定を消した人に、古い設定を返さない。
     let _ = fs::remove_file(kept(file));

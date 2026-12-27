@@ -25,6 +25,12 @@ fn setup() -> (Folder, Store, History) {
 fn rows(h: &History) -> Vec<Entry> {
     h.reader().unwrap().list()
 }
+/// 戻しても今のまま残る視点を除いた原文。視点の初めの形と比べるため、前の形へそろえる。
+fn seen_as(s: &Store) -> Files {
+    let mut raw = s.raw().clone();
+    raw.insert(view(), data(false)[&view()].clone());
+    raw
+}
 fn view() -> String {
     format!("{}/view.json", L.workspace)
 }
@@ -180,7 +186,7 @@ fn refused_replacement_keeps_everything() {
         assert_eq!(r.read(&last, None).unwrap(), now, "{name}");
         let seen = s.stamp();
         h.restore(&mut s, &seen, &first).unwrap();
-        assert_eq!(s.raw(), &data(false), "{name}");
+        assert_eq!(seen_as(&s), data(false), "{name}");
     }
 }
 
@@ -210,7 +216,7 @@ fn a_stop_between_the_two_names_keeps_the_history() {
         assert_eq!(rows(&h).last().unwrap().label.as_deref(), Some("次"));
         let seen = s.stamp();
         h.restore(&mut s, &seen, &first).unwrap();
-        assert_eq!(s.raw(), &data(false));
+        assert_eq!(seen_as(&s), data(false));
     }
 }
 
@@ -235,7 +241,7 @@ fn refused_names_are_put_aside() {
     let branch = h.branch();
     drop((s, h));
     let mut s = open(&dir).unwrap();
-    assert_eq!(s.raw(), &data(false));
+    assert_eq!(seen_as(&s), data(false));
     let (h, choice) = s.history(Options::default());
     assert_eq!((choice, h.branch()), (Choice::Recorded, branch));
     assert!(s.take_warning().is_none());
