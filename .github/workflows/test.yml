@@ -52,4 +52,5 @@ jobs:
           exit $failed
       - name: 実際のごみ箱へ入れて戻す試験
         if: ${{ !cancelled() }}
-        run: cargo test -p theocore --features works --locked --lib works:: -- --ignored --test-threads=1
+        run: |
+          cargo test -p theocore --features works --locked --lib works:: -- --ignored --test-threads=1
