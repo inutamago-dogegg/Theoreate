@@ -94,6 +94,9 @@ fn stdio() {
         .map_while(std::result::Result::ok)
     {
         let r: Value = serde_json::from_str(&line).unwrap();
+        if case == "record" && record_rpc(&r) {
+            continue;
+        }
         match r["method"].as_str().unwrap() {
             "account/read" => {
                 assert_eq!(r["params"]["refreshToken"], false);
@@ -678,6 +681,9 @@ fn fake() {
     };
     let args: Vec<String> = serde_json::from_str(&raw).unwrap();
     let case = fs::read_to_string("test-transport").unwrap();
+    if case == "record" {
+        record_command(&args);
+    }
     println!();
     let probe = |s: &str| println!("probe:{s}");
     let pause = || thread::sleep(Duration::from_secs(120));
@@ -1256,4 +1262,411 @@ mod windows_spawn {
         );
         std::fs::remove_dir(dir).unwrap();
     }
+}
+
+fn wait_for(ready: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn record(name: &str) {
+    let file = Path::new("..").join(format!("{name}-{}", std::process::id()));
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .unwrap()
+        .write_all(b"x")
+        .unwrap();
+}
+
+fn record_command(args: &[String]) {
+    let name = if args[0] == "--version" {
+        "version"
+    } else if args.iter().any(|a| a == "generate-json-schema") {
+        "schema"
+    } else if args.iter().any(|a| a == "mcp") {
+        "list"
+    } else if args[0] == "exec" {
+        "exec"
+    } else {
+        "server"
+    };
+    record(name);
+    if Path::new("../barrier").exists() && matches!(name, "version" | "schema" | "list") {
+        fs::write(name.to_owned() + ".ready", []).unwrap();
+        wait_for(|| {
+            ["version.ready", "schema.ready", "list.ready"]
+                .iter()
+                .all(|p| Path::new(p).exists())
+        });
+    }
+    if Path::new(&format!("../hold-{name}")).exists() {
+        record(&format!("held-{name}"));
+        wait_for(|| Path::new("../release").exists());
+    }
+    if name == "list" && Path::new("../bad-list").exists() {
+        eprintln!("offline");
+        fs::write("../failed", []).unwrap();
+        std::process::exit(1);
+    }
+    if name == "version" && Path::new("../bad-version").exists() {
+        wait_for(|| Path::new("../failed").exists());
+        eprintln!("unauthorized");
+        std::process::exit(1);
+    }
+    if name == "schema" && Path::new("../bad-schema").exists() {
+        std::process::exit(1);
+    }
+}
+
+fn record_rpc(r: &Value) -> bool {
+    let method = r["method"].as_str().unwrap().replace('/', "_");
+    record(&method);
+    if Path::new(&format!("../hold-{method}")).exists() {
+        wait_for(|| Path::new("../release").exists());
+    }
+    let response = match method.as_str() {
+        "account_read" if Path::new("../login").exists() => {
+            json!({"id":6,"result":{"requiresOpenaiAuth":true,"account":null}})
+        }
+        "mcpServerStatus_list" if Path::new("../blocked").exists() => {
+            json!({"id":5,"result":{"data":[{"name":"fake","runtimeStatus":"connected"}]}})
+        }
+        "mcpServerStatus_list" if Path::new("../fallback").exists() => {
+            json!({"id":5,"error":{"code":-32602}})
+        }
+        _ => return false,
+    };
+    println!("{response}");
+    true
+}
+
+struct Fixture {
+    c: Codex,
+    root: Folder,
+}
+impl Fixture {
+    fn new(flags: &[&str]) -> Self {
+        let mut s = settings();
+        let root = Folder::create(&s).unwrap();
+        s.directory = root.0.clone();
+        for flag in flags {
+            fs::write(root.0.join(flag), []).unwrap();
+        }
+        if flags.contains(&"copy") {
+            let bin = root.0.join("fake.exe");
+            fs::copy(env::current_exe().unwrap(), &bin).unwrap();
+            s.executable = Some(bin);
+        }
+        let mut c = Codex::new(s);
+        c.case = "record";
+        Self { c, root }
+    }
+    fn mark(&self, flag: &str) {
+        fs::write(self.root.0.join(flag), []).unwrap();
+    }
+    fn calls(&self, name: &str) -> usize {
+        let prefix = format!("{name}-");
+        fs::read_dir(&self.root.0)
+            .unwrap()
+            .flatten()
+            .filter(|f| {
+                f.file_name()
+                    .to_string_lossy()
+                    .strip_prefix(&prefix)
+                    .is_some_and(|id| id.parse::<u32>().is_ok())
+            })
+            .map(|f| f.metadata().unwrap().len() as usize)
+            .sum()
+    }
+    fn assert_stopped(&self) {
+        assert_eq!(self.folders(), 0);
+        for file in fs::read_dir(&self.root.0).unwrap().flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            let Some(pid) = name
+                .rsplit_once('-')
+                .and_then(|(_, s)| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            #[cfg(unix)]
+            {
+                unsafe extern "C" {
+                    fn kill(pid: i32, signal: i32) -> i32;
+                }
+                // 信号を送らず、試験の子が残っていないかだけを見る。
+                assert_eq!(unsafe { kill(pid as i32, 0) }, -1, "{name}");
+            }
+            #[cfg(windows)]
+            {
+                use windows::Win32::{
+                    Foundation::{CloseHandle, WAIT_OBJECT_0},
+                    System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+                };
+                unsafe {
+                    if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                        let status = WaitForSingleObject(handle, 0);
+                        CloseHandle(handle).unwrap();
+                        assert_eq!(status, WAIT_OBJECT_0, "{name}");
+                    }
+                }
+            }
+        }
+    }
+    fn folders(&self) -> usize {
+        fs::read_dir(&self.root.0)
+            .unwrap()
+            .flatten()
+            .filter(|f| f.path().is_dir())
+            .count()
+    }
+    fn prepare(&self) -> thread::JoinHandle<Result<()>> {
+        let c = self.c.clone();
+        thread::spawn(move || c.prepare(false, &|| false))
+    }
+    fn replace(&self) {
+        let path = self.c.settings.executable.as_ref().unwrap();
+        fs::rename(path, self.root.0.join("previous.exe")).unwrap();
+        fs::copy(env::current_exe().unwrap(), path).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+    }
+}
+
+#[test]
+fn probes_overlap_and_keep_priority() {
+    let f = Fixture::new(&["barrier"]);
+    f.c.check(&|| false).unwrap();
+    assert_eq!(f.calls("list"), 1);
+    let f = Fixture::new(&["barrier", "bad-version", "bad-list", "hold-schema"]);
+    assert_eq!(f.c.check(&|| false), Err(Failure::Login));
+    f.assert_stopped();
+    assert_eq!(f.calls("server"), 0);
+    let f = Fixture::new(&["bad-list", "bad-schema"]);
+    f.c.check(&|| false).unwrap();
+    assert_eq!(f.calls("exec"), 1);
+    f.assert_stopped();
+    let f = Fixture::new(&["bad-list"]);
+    assert_eq!(f.c.check(&|| false), Err(Failure::Offline));
+    fs::remove_file(f.root.0.join("bad-list")).unwrap();
+    f.c.check(&|| false).unwrap();
+    assert_eq!(f.calls("version"), 2);
+}
+
+#[test]
+fn cancel_preparation_at_each_stage() {
+    for name in ["version", "schema", "list", "account_read"] {
+        let f = Fixture::new(&[&format!("hold-{name}")]);
+        let marker = if name == "account_read" {
+            name.to_owned()
+        } else {
+            format!("held-{name}")
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancel.clone();
+        let c = f.c.clone();
+        let job = thread::spawn(move || {
+            c.prepare(false, &|| flag.load(std::sync::atomic::Ordering::Acquire))
+        });
+        wait_for(|| f.calls(&marker) == 1);
+        let start = Instant::now();
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(job.join().unwrap(), Err(Failure::Interrupted));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        f.assert_stopped();
+        f.mark("release");
+        assert_eq!(run(&f.c, request("retry")).last(), Some(&Event::Finished));
+    }
+}
+
+#[test]
+fn cached_shape_never_skips_isolation() {
+    let f = Fixture::new(&[]);
+    f.c.check(&|| false).unwrap();
+    f.mark("blocked");
+    assert_eq!(
+        run(&f.c, request("work")).last(),
+        Some(&Event::Failed(Failure::Isolation { sent: false }))
+    );
+    for key in ["version", "schema"] {
+        assert_eq!(f.calls(key), 1);
+    }
+    for key in ["list", "mcpServerStatus_list"] {
+        assert_eq!(f.calls(key), 2);
+    }
+    assert_eq!(f.calls("turn_start"), 0);
+}
+
+#[test]
+fn cache_requires_stable_executable() {
+    let f = Fixture::new(&["copy"]);
+    f.c.check(&|| false).unwrap();
+    f.replace();
+    f.c.check(&|| false).unwrap();
+    assert_eq!(f.calls("version"), 2);
+    let f = Fixture::new(&["copy", "hold-list"]);
+    let job = f.prepare();
+    wait_for(|| f.calls("held-list") == 1);
+    f.replace();
+    f.mark("release");
+    job.join().unwrap().unwrap();
+    f.c.shutdown();
+    f.c.check(&|| false).unwrap();
+    assert_eq!(f.calls("schema"), 2);
+}
+
+#[test]
+fn fallback_forgets_shape() {
+    let f = Fixture::new(&["fallback"]);
+    f.c.check(&|| false).unwrap();
+    fs::remove_file(f.root.0.join("fallback")).unwrap();
+    f.c.check(&|| false).unwrap();
+    assert_eq!(f.calls("version"), 3);
+    assert_eq!(f.calls("schema"), 2);
+    assert_eq!(f.calls("list"), 2);
+}
+
+#[test]
+fn preparation_stops_before_thread_and_reuses_child() {
+    let f = Fixture::new(&[]);
+    for _ in 0..2 {
+        f.c.prepare(false, &|| false).unwrap();
+    }
+    assert_eq!(f.calls("account_read"), 1);
+    assert_eq!(f.calls("thread_start"), 0);
+    assert_eq!(f.calls("turn_start"), 0);
+    assert_eq!(run(&f.c, request("one")).last(), Some(&Event::Finished));
+    assert_eq!(f.calls("server"), 1);
+    assert_eq!(f.calls("initialize"), 1);
+    assert_eq!(f.calls("mcpServerStatus_list"), 1);
+    assert_eq!(f.calls("turn_start"), 1);
+    f.c.prepare(true, &|| false).unwrap();
+    assert_eq!(f.calls("server"), 2);
+    assert_eq!(f.folders(), 1);
+    f.c.shutdown();
+    assert_eq!(f.folders(), 0);
+    let f = Fixture::new(&["bad-schema"]);
+    f.c.prepare(false, &|| false).unwrap();
+    assert_eq!(f.folders(), 0);
+}
+
+#[test]
+fn request_waits_for_preparation_or_recovers() {
+    for failed in [false, true] {
+        let f = Fixture::new(&["hold-account_read"]);
+        if failed {
+            f.mark("login");
+        }
+        let job = f.prepare();
+        wait_for(|| f.calls("account_read") == 1);
+        let mut turn = start(Arc::new(f.c.clone()), request("one"));
+        wait_for(|| {
+            f.c.connections.lock().unwrap().preparing[0]
+                .as_ref()
+                .is_some_and(|p| Arc::strong_count(p) >= 3)
+        });
+        assert_eq!(f.calls("server"), 1);
+        f.mark("release");
+        assert_eq!(
+            job.join().unwrap(),
+            if failed { Err(Failure::Login) } else { Ok(()) }
+        );
+        assert_eq!(collect(&mut turn).last(), Some(&Event::Finished));
+        assert_eq!(f.calls("server"), if failed { 2 } else { 1 });
+        assert_eq!(f.folders(), 1);
+    }
+}
+
+#[test]
+fn shutdown_fences_preparation_and_request() {
+    let f = Fixture::new(&["hold-account_read"]);
+    let first = f.prepare();
+    wait_for(|| f.calls("account_read") == 1);
+    let other = f.prepare();
+    wait_for(|| {
+        f.c.connections.lock().unwrap().preparing[0]
+            .as_ref()
+            .is_some_and(|p| Arc::strong_count(p) >= 3)
+    });
+    f.mark("release");
+    first.join().unwrap().unwrap();
+    other.join().unwrap().unwrap();
+    assert_eq!(f.calls("server"), 1);
+    let f = Fixture::new(&["hold-account_read", "hold-turn_start"]);
+    let job = f.prepare();
+    wait_for(|| f.calls("account_read") == 1);
+    let mut r = request("other");
+    r.research = true;
+    let mut turn = start(Arc::new(f.c.clone()), r);
+    wait_for(|| f.calls("turn_start") == 1);
+    f.c.shutdown();
+    f.mark("release");
+    job.join().unwrap().unwrap();
+    assert_eq!(collect(&mut turn).last(), Some(&Event::Finished));
+    assert_eq!(f.folders(), 0);
+    f.c.prepare(false, &|| false).unwrap();
+    assert_eq!(f.folders(), 1);
+}
+
+#[test]
+#[ignore = "接続と待機の時間を測る"]
+fn connection_stages() {
+    for i in 1..=5 {
+        let c = provider("normal");
+        for label in ["初回", "記憶後", "準備後", "再利用"] {
+            if matches!(label, "記憶後" | "準備後") {
+                c.shutdown();
+            }
+            if label == "準備後" {
+                c.prepare(false, &|| false).unwrap();
+            }
+            let start = Instant::now();
+            assert_eq!(run(&c, request("one")).last(), Some(&Event::Finished));
+            eprintln!("{i}回目 {label} {:?}", start.elapsed());
+        }
+    }
+}
+
+#[test]
+fn cancelled_waiter_leaves_preparation_running() {
+    let f = Fixture::new(&["hold-account_read"]);
+    let job = f.prepare();
+    wait_for(|| f.calls("account_read") == 1);
+    let mut turn = start(Arc::new(f.c.clone()), request("one"));
+    wait_for(|| {
+        f.c.connections.lock().unwrap().preparing[0]
+            .as_ref()
+            .is_some_and(|p| Arc::strong_count(p) >= 3)
+    });
+    let now = Instant::now();
+    turn.cancel();
+    assert_eq!(collect(&mut turn).last(), Some(&Event::Cancelled));
+    assert!(now.elapsed() < Duration::from_secs(3));
+    f.mark("release");
+    job.join().unwrap().unwrap();
+    assert_eq!(f.calls("server"), 1);
+    assert_eq!(f.calls("turn_start"), 0);
+    assert_eq!(f.folders(), 1);
+}
+
+#[test]
+fn concurrent_request_and_preparation_leave_one_child() {
+    let f = Fixture::new(&["hold-turn_start"]);
+    let mut turn = start(Arc::new(f.c.clone()), request("one"));
+    wait_for(|| f.calls("turn_start") == 1);
+    f.c.prepare(false, &|| false).unwrap();
+    f.mark("release");
+    assert_eq!(collect(&mut turn).last(), Some(&Event::Finished));
+    assert_eq!(f.folders(), 1);
+    f.c.shutdown();
+    f.assert_stopped();
 }
