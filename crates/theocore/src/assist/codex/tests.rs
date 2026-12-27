@@ -1073,3 +1073,163 @@ fn blocked_and_debug() {
     assert!(!format!("{events:?}").contains("private"));
     assert!(!format!("{:?}", Event::Reply("private".into())).contains("private"));
 }
+
+#[cfg(windows)]
+mod windows_spawn {
+    use super::Tree;
+    use std::{
+        env,
+        io::{self, Read, Write},
+        os::windows::io::AsRawHandle,
+        process::Command,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+    use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    const PROBE: &str = "assist::codex::tests::windows_spawn::probe";
+    const OWNER: &str = "assist::codex::tests::windows_spawn::owner";
+
+    #[test]
+    fn probe() {
+        let Ok(mode) = env::var("THEO_SPAWN_PROBE") else {
+            return;
+        };
+        if mode == "args" {
+            writeln!(io::stderr(), "{:?}", env::args_os().collect::<Vec<_>>()).unwrap();
+            return;
+        }
+        assert_eq!(env::var("THEO_SPAWN_PROBE").unwrap(), "日本語");
+        assert_eq!(env::var("TEST_JOB_STAGE").unwrap(), "child");
+        assert!(env::var_os("CODEX_THREAD_ID").is_none());
+        assert!(env::var_os("CODEX_INTERNAL_ORIGINATOR_OVERRIDE").is_none());
+        io::stdin().read_exact(&mut [0]).unwrap();
+        std::process::exit(259);
+    }
+
+    #[test]
+    fn inherited_environment_and_handles() {
+        for mode in ["args", "日本語"] {
+            assert!(
+                Command::new(env::current_exe().unwrap())
+                    .args(["--exact", OWNER, "--nocapture"])
+                    .env("THEO_SPAWN_PROBE", mode)
+                    .env("TEST_JOB_STAGE", "owner")
+                    .env("codex_thread_id", "remove")
+                    .env("Codex_Internal_Originator_Override", "remove")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+
+    #[test]
+    fn owner() {
+        let Ok(mode) = env::var("THEO_SPAWN_PROBE") else {
+            return;
+        };
+        let exe = env::current_exe().unwrap();
+        let dir = env::current_dir().unwrap();
+        let mut args = ["--exact", PROBE, "--nocapture"].map(String::from).to_vec();
+        if mode == "args" {
+            args.extend(
+                [
+                    "a b",
+                    "a\tb",
+                    "a\"b",
+                    "end\\",
+                    "a b\\",
+                    "a\\\"b",
+                    "a b\\\\\"c",
+                    "日本語",
+                    "",
+                ]
+                .map(String::from),
+            );
+            let expected = Command::new(&exe).args(&args).output().unwrap();
+            assert!(expected.status.success());
+            assert!(!expected.stderr.is_empty());
+            let mut tree = Tree::spawn(exe.as_os_str(), &args, &dir).unwrap();
+            let mut actual = Vec::new();
+            tree.child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_end(&mut actual)
+                .unwrap();
+            assert!(tree.child.wait().unwrap().success());
+            assert_eq!(actual, expected.stderr);
+            return;
+        }
+
+        let (mut read, write) = io::pipe().unwrap();
+        unsafe {
+            SetHandleInformation(
+                HANDLE(write.as_raw_handle()),
+                HANDLE_FLAG_INHERIT.0,
+                HANDLE_FLAG_INHERIT,
+            )
+            .unwrap();
+        }
+        let mut tree = Tree::spawn(exe.as_os_str(), &args, &dir).unwrap();
+        drop(write);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(read.read(&mut [0]));
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(), 0);
+        assert!(tree.child.try_wait().unwrap().is_none());
+        tree.child.stdin.take().unwrap().write_all(&[1]).unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(status) = tree.child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(259));
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(tree.child.wait().unwrap().code(), Some(259));
+    }
+
+    #[test]
+    fn executable_and_input_errors() {
+        let dir = env::temp_dir().join(format!("spawn-errors-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for (name, kind) in [
+            ("missing.exe", io::ErrorKind::NotFound),
+            ("script.cmd", io::ErrorKind::InvalidInput),
+            ("script.BAT", io::ErrorKind::InvalidInput),
+            ("bad\0.exe", io::ErrorKind::InvalidInput),
+        ] {
+            assert_eq!(
+                Tree::spawn(dir.join(name).as_os_str(), &[], &dir)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                kind
+            );
+        }
+        assert_eq!(
+            Tree::spawn("relative.exe".as_ref(), &[], &dir)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            Tree::spawn(
+                env::current_exe().unwrap().as_os_str(),
+                &["a\0b".into()],
+                &dir
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
