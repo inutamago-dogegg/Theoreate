@@ -5,7 +5,7 @@ mod kept;
 #[cfg(test)]
 mod tests;
 mod words;
-pub use kept::{End, Kept, KeptError, reopen};
+pub use kept::{End, Kept, KeptError, forget, reopen};
 pub use words::{Words, cancelled_words, not_kept_words};
 
 use serde_json::Value;

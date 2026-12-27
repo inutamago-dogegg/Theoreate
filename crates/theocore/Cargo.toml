@@ -8,6 +8,7 @@ publish = false
 
 [features]
 default = []
+keys = ["dep:serde", "dep:serde_json"]
 assist = ["dep:serde_json", "dep:windows", "windows/Win32_Security",
     "windows/Win32_System_JobObjects", "windows/Win32_System_Threading",
     "windows/Win32_System_Pipes", "windows/Win32_Globalization"]
