@@ -7,6 +7,7 @@
 - `Shelf::open` に場所とツールを渡す。`list` は公開用の項目と読めなかった番号・理由を分ける。`info` と `source` で情報と原文を開く。`snapshot / add / copy / restore_asset / hide / show` で追加、取り出し、非表示と復帰を行う。`stream` は作品資料の分割転送。`transfer` の list は従来の配列、shelf は items と unreadable を返す。reason は Error の種類名。
 - 追加時に `.<番号>.part` と `.<番号>.<プロセス番号>-<連番>.old` を調べる。中の全階層を含めて一日より古く、リンクがない場合だけ、別の .old に改名してから消す。失敗は無視する。同じ番号の書きかけは Unfinished。書き終えたフォルダを改名して公開し、Unix では親を同期する。
 
+- `snapshot_with`、`add_with`、`copy_with`、`restore_asset_with`、`transfer_with` は、写した量と全体の量を受け取り、続けるかを返す関数を渡せる。途中は多くても0.1秒に一度、写し終えて名前を付ける直前に必ず一度呼ぶ。`false` を返すと、すぐ書きかけを消して `Cancelled` を返す。元と、棚のほかの物は変わらない。
 - 桁がとても大きい数や17桁を超える小数は、読み書きで丸まる。0.4.0と同じ。
 - リンクはシンボリックリンクとジャンクションを断る。
 

@@ -3,7 +3,8 @@ fn publish(root: &Path, id: &str, clip: bool, info: &Value, bytes: &[u8]) -> Res
     if clip {
         let from = root.with_extension("input");
         publish(&from, id, false, info, bytes)?;
-        return stream::copy(&from, root, id, id, Some(("other", None)));
+        let extra = Some(("other", None));
+        return stream::copy(&from, root, id, id, extra, &mut Watch::new(None), true);
     }
     let req = json!({"id":id,"info":info,"offset":0});
     stream::chunk(root, &req, bytes)?;

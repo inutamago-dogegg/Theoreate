@@ -27,6 +27,8 @@ pub enum Error {
     Corrupt(PathBuf),
     Newer(PathBuf),
     Private,
+    /// 写している途中で取りやめた。書きかけは消してある。
+    Cancelled,
     TooLarge(PathBuf),
     Link(PathBuf),
     Full(PathBuf),
@@ -55,6 +57,7 @@ impl Error {
             Self::Corrupt(_) => "Corrupt",
             Self::Newer(_) => "Newer",
             Self::Private => "Private",
+            Self::Cancelled => "Cancelled",
             Self::TooLarge(_) => "TooLarge",
             Self::Link(_) => "Link",
             Self::Full(_) => "Full",
@@ -72,10 +75,49 @@ impl From<Error> for io::Error {
             Error::Missing(_) => ErrorKind::NotFound,
             Error::Full(_) => ErrorKind::StorageFull,
             Error::Denied(_) => ErrorKind::PermissionDenied,
+            Error::Cancelled => ErrorKind::Interrupted,
             Error::Io(_) | Error::Place(_) => ErrorKind::Other,
             _ => ErrorKind::InvalidData,
         }
         .into()
+    }
+}
+/// 写した量と全体の量(バイト)を受け取り、続けるなら true を返す。
+///
+/// 途中は多くても0.1秒に一度。写し終えて名前を付ける直前に、全体の量で必ず一度呼ぶ。
+/// 写す物がなければ、その一度だけ (0, 0) で呼ぶ。
+pub type Progress<'a> = &'a mut dyn FnMut(u64, u64) -> bool;
+
+struct Watch<'a> {
+    tell: Option<Progress<'a>>,
+    done: u64,
+    total: u64,
+    last: std::time::Instant,
+}
+impl<'a> Watch<'a> {
+    fn new(tell: Option<Progress<'a>>) -> Self {
+        Self {
+            tell,
+            done: 0,
+            total: 0,
+            last: std::time::Instant::now(),
+        }
+    }
+    fn call(&mut self) -> Result<()> {
+        self.last = std::time::Instant::now();
+        if let Some(tell) = &mut self.tell
+            && !tell(self.done, self.total)
+        {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+    fn step(&mut self, n: u64) -> Result<()> {
+        self.done += n;
+        if self.done < self.total && self.last.elapsed() >= std::time::Duration::from_millis(100) {
+            self.call()?;
+        }
+        Ok(())
     }
 }
 trait At<T> {
@@ -399,8 +441,29 @@ impl Shelf {
         &self,
         root: &Path,
         id: &str,
+        item: Value,
+        origin: Option<&Origin>,
+    ) -> Result<()> {
+        self.save(root, id, item, origin, Watch::new(None))
+    }
+    /// 進み具合を知らせながら、構造と引用した資料を保存する。
+    pub fn snapshot_with(
+        &self,
+        root: &Path,
+        id: &str,
+        item: Value,
+        origin: Option<&Origin>,
+        progress: Progress<'_>,
+    ) -> Result<()> {
+        self.save(root, id, item, origin, Watch::new(Some(progress)))
+    }
+    fn save(
+        &self,
+        root: &Path,
+        id: &str,
         mut item: Value,
         origin: Option<&Origin>,
+        mut watch: Watch<'_>,
     ) -> Result<()> {
         check(valid(id) && item.is_object())?;
         stage::clean(&self.dir);
@@ -418,6 +481,10 @@ impl Shelf {
             return Err(Error::TooLarge(path));
         }
         stage::publish(&self.dir, id, |temp| {
+            for key in &files {
+                let size = metadata(root, key, false)?["size"].as_u64();
+                watch.total += size.unwrap_or_default();
+            }
             for key in files {
                 stream::copy(
                     root,
@@ -425,6 +492,8 @@ impl Shelf {
                     key,
                     key,
                     Some((&self.tool, None)),
+                    &mut watch,
+                    false,
                 )?;
             }
             #[cfg(test)]
@@ -432,26 +501,82 @@ impl Shelf {
             stage::record(temp, true, &bytes)?;
             #[cfg(test)]
             tests::interrupt(&self.dir, "snapshot");
-            Ok(())
+            watch.call()
         })
     }
     /// 作品の資料を棚へ写す。
     pub fn add(&self, root: &Path, id: &str, new: &str, origin: Option<&Origin>) -> Result<()> {
+        self.put(root, id, new, origin, None)
+    }
+    /// 進み具合を知らせながら、作品の資料を棚へ写す。
+    pub fn add_with(
+        &self,
+        root: &Path,
+        id: &str,
+        new: &str,
+        origin: Option<&Origin>,
+        progress: Progress<'_>,
+    ) -> Result<()> {
+        self.put(root, id, new, origin, Some(progress))
+    }
+    fn put(
+        &self,
+        root: &Path,
+        id: &str,
+        new: &str,
+        origin: Option<&Origin>,
+        progress: Option<Progress<'_>>,
+    ) -> Result<()> {
         stage::clean(&self.dir);
-        stream::copy(root, &self.dir, id, new, Some((&self.tool, origin)))
+        let extra = Some((self.tool.as_str(), origin));
+        let mut watch = Watch::new(progress);
+        stream::copy(root, &self.dir, id, new, extra, &mut watch, true)
     }
     /// 棚の資料を作品へ写す。
     pub fn copy(&self, root: &Path, id: &str, new: &str) -> Result<()> {
-        stream::copy(&self.dir, root, id, new, None)
+        stream::copy(&self.dir, root, id, new, None, &mut Watch::new(None), true)
+    }
+    /// 進み具合を知らせながら、棚の資料を作品へ写す。
+    pub fn copy_with(
+        &self,
+        root: &Path,
+        id: &str,
+        new: &str,
+        progress: Progress<'_>,
+    ) -> Result<()> {
+        let mut watch = Watch::new(Some(progress));
+        stream::copy(&self.dir, root, id, new, None, &mut watch, true)
     }
     /// 構造が引用した資料を作品へ写す。
     pub fn restore_asset(&self, root: &Path, id: &str, source: &str, new: &str) -> Result<()> {
+        self.take(root, id, source, new, None)
+    }
+    /// 進み具合を知らせながら、構造が引用した資料を作品へ写す。
+    pub fn restore_asset_with(
+        &self,
+        root: &Path,
+        id: &str,
+        source: &str,
+        new: &str,
+        progress: Progress<'_>,
+    ) -> Result<()> {
+        self.take(root, id, source, new, Some(progress))
+    }
+    fn take(
+        &self,
+        root: &Path,
+        id: &str,
+        source: &str,
+        new: &str,
+        progress: Option<Progress<'_>>,
+    ) -> Result<()> {
         let info = self.info(id)?;
         let dir = self.dir.join(id);
         check(assets(&info["snapshot"], &dir.join(names(true)))?.contains(source))?;
         let from = dir.join("assets");
         safe(&from)?;
-        stream::copy(&from, root, source, new, None)
+        let mut watch = Watch::new(progress);
+        stream::copy(&from, root, source, new, None, &mut watch, true)
     }
     /// 一件を隠す。
     pub fn hide(&self, id: &str) -> Result<()> {
@@ -516,6 +641,18 @@ pub fn transfer(
     bytes: Vec<u8>,
     tool: &str,
 ) -> Result<Vec<u8>> {
+    transfer_with(root, clips, req, bytes, tool, &mut |_, _| true)
+}
+
+/// `transfer` と同じ。写す操作(snapshot、restoreAsset、copy)だけ、進み具合を知らせる。
+pub fn transfer_with(
+    root: &Path,
+    clips: &Path,
+    req: Value,
+    bytes: Vec<u8>,
+    tool: &str,
+    progress: Progress<'_>,
+) -> Result<Vec<u8>> {
     let id = req["id"].as_str().unwrap_or_default();
     let new = req["newId"].as_str().unwrap_or_default();
     let clip = req["clip"] == true;
@@ -523,9 +660,13 @@ pub fn transfer(
     let shelf = || Shelf::open(clips, tool);
     let origin = || req.get("origin").map(Origin::parse).transpose();
     match req["op"].as_str() {
-        Some("snapshot") => shelf()?.snapshot(root, id, req["item"].clone(), origin()?.as_ref())?,
+        Some("snapshot") => {
+            let item = req["item"].clone();
+            shelf()?.snapshot_with(root, id, item, origin()?.as_ref(), progress)?
+        }
         Some("restoreAsset") => {
-            shelf()?.restore_asset(root, id, req["source"].as_str().unwrap_or_default(), new)?
+            let source = req["source"].as_str().unwrap_or_default();
+            shelf()?.restore_asset_with(root, id, source, new, progress)?
         }
         Some("chunk") => stream::chunk(root, &req, &bytes)?,
         Some("finish") => return stream::finish(root, &req),
@@ -545,8 +686,8 @@ pub fn transfer(
         }
         Some("read") => return Ok(load(from, id, clip)?.1),
         Some("info") => return encode(&metadata(from, id, clip)?),
-        Some("copy") if clip => shelf()?.copy(root, id, new)?,
-        Some("copy") => shelf()?.add(root, id, new, origin()?.as_ref())?,
+        Some("copy") if clip => shelf()?.copy_with(root, id, new, progress)?,
+        Some("copy") => shelf()?.add_with(root, id, new, origin()?.as_ref(), progress)?,
         Some("hide") => shelf()?.hide(id)?,
         Some("show") => shelf()?.show(id)?,
         _ => return Err(Error::Invalid),

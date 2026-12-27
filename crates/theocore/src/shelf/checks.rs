@@ -426,3 +426,92 @@ fn held() {
     crate::patient::rename_dir(&part, &s.dir.join(ID)).unwrap();
     release.join().unwrap();
 }
+
+#[test]
+fn progress_and_cancel() {
+    const SIZE: usize = 5 * 1024 * 1024 + 3;
+    let t = Temp::new("progress");
+    let s = t.shelf();
+    let refs = t.refs();
+    let dir = refs.join(ID);
+    fs::create_dir_all(&dir).unwrap();
+    let body: Vec<u8> = (0..SIZE).map(|n| (n % 251) as u8).collect();
+    fs::write(dir.join("original.mp4"), &body).unwrap();
+    let info = json!({"id":ID,"version":1,"ext":"mp4","size":SIZE});
+    fs::write(dir.join("info.json"), encode(&info).unwrap()).unwrap();
+    let mut structure = item();
+    structure["snapshot"]["nodes"][0]["citation"] = json!({"sourceId":ID});
+    s.add(&refs, ID, B, None).unwrap();
+    s.snapshot(&refs, C, structure.clone(), None).unwrap();
+    let new = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+    let names = |p: &Path| {
+        let mut v: Vec<_> = fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        v.sort();
+        v
+    };
+    let before = (names(&s.dir), names(&refs));
+    let run = |op: usize, f: Progress<'_>| match op {
+        0 => s.add_with(&refs, ID, new, None, f),
+        1 => s.copy_with(&refs, B, new, f),
+        2 => s.snapshot_with(&refs, new, structure.clone(), None, f),
+        _ => s.restore_asset_with(&refs, C, ID, new, f),
+    };
+    for op in 0..4 {
+        // 途中でも、最後の一回でも、取りやめれば何も残らない。
+        for last in [false, true] {
+            let result = run(op, &mut |done, total| {
+                assert_eq!(total, SIZE as u64);
+                // last なら最後だけ、そうでなければ途中だけで止める。
+                (done == total) != last
+            });
+            // 速いディスクでは途中の知らせがないことがある。
+            if last {
+                assert_eq!(result, Err(Error::Cancelled));
+            } else if result.is_ok() {
+                let root = if op % 2 == 0 { &s.dir } else { &refs };
+                fs::remove_dir_all(root.join(new)).unwrap();
+            }
+            assert_eq!((names(&s.dir), names(&refs)), before);
+        }
+        let mut seen = vec![];
+        run(op, &mut |done, total| {
+            seen.push((done, total, std::time::Instant::now()));
+            true
+        })
+        .unwrap();
+        assert_eq!(seen.last().unwrap().0, SIZE as u64);
+        assert_eq!(seen.iter().filter(|x| x.0 == x.1).count(), 1);
+        let part = &seen[..seen.len() - 1];
+        assert!(part.is_sorted_by(|a, b| a.0 < b.0 && b.2 - a.2 >= Duration::from_millis(100)));
+        let root = if op % 2 == 0 { &s.dir } else { &refs };
+        fs::remove_dir_all(root.join(new)).unwrap();
+    }
+    assert_eq!(fs::read(dir.join("original.mp4")).unwrap(), body);
+    assert_eq!(load(&s.dir, B, true).unwrap().1, body);
+    // 途中の知らせは時計に任せず、直接確かめる。
+    let mut seen = vec![];
+    let mut tell = |done, _| {
+        seen.push(done);
+        done < 3
+    };
+    let mut watch = Watch::new(Some(&mut tell));
+    watch.total = 10;
+    watch.step(1).unwrap();
+    watch.last -= Duration::from_millis(100);
+    watch.step(1).unwrap();
+    watch.step(1).unwrap();
+    watch.last -= Duration::from_millis(100);
+    assert_eq!(watch.step(1), Err(Error::Cancelled));
+    assert_eq!(seen, [2, 4]);
+    // 写す物がなくても、終わりは知らせる。
+    let mut ends = vec![];
+    s.snapshot_with(&refs, new, item(), None, &mut |a, b| {
+        ends.push((a, b));
+        true
+    })
+    .unwrap();
+    assert_eq!(ends, [(0, 0)]);
+}

@@ -128,7 +128,12 @@ pub fn finish(root: &Path, req: &Value) -> Result<Vec<u8>> {
     Ok(b"{}".to_vec())
 }
 /// 大きな動画も短い時間で写せるように、まとめて読み書きする。
-fn pour(src: &mut fs::File, dest: &mut fs::File) -> io::Result<u64> {
+fn pour(
+    src: &mut fs::File,
+    dest: &mut fs::File,
+    path: &Path,
+    watch: &mut Watch<'_>,
+) -> Result<u64> {
     let mut block = vec![0; 1024 * 1024];
     let mut total = 0;
     loop {
@@ -136,10 +141,11 @@ fn pour(src: &mut fs::File, dest: &mut fs::File) -> io::Result<u64> {
             Ok(0) => return Ok(total),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(Error::at(path, e)),
         };
-        dest.write_all(&block[..n])?;
+        dest.write_all(&block[..n]).at(path)?;
         total += n as u64;
+        watch.step(n as u64)?;
     }
 }
 pub(super) fn copy(
@@ -148,6 +154,8 @@ pub(super) fn copy(
     id: &str,
     new: &str,
     extra: Option<(&str, Option<&Origin>)>,
+    watch: &mut Watch<'_>,
+    alone: bool,
 ) -> Result<()> {
     check(valid(new))?;
     let clip = extra.is_none();
@@ -164,6 +172,9 @@ pub(super) fn copy(
     if data.len() > if clip { 65536 } else { LIMIT } {
         return Err(Error::TooLarge(to.join(new).join(names(!clip))));
     }
+    if alone {
+        watch.total = info["size"].as_u64().unwrap_or_default();
+    }
     stage::publish(to, new, |temp| {
         let path = temp.join(original(info["ext"].as_str().unwrap_or_default())?);
         let mut dest = fs::File::create_new(&path).at(&path)?;
@@ -177,7 +188,8 @@ pub(super) fn copy(
         };
         #[cfg(not(test))]
         let first = 0;
-        if info["size"] != first + pour(&mut src, &mut dest).at(&path)? {
+        watch.done += first;
+        if info["size"] != first + pour(&mut src, &mut dest, &path, watch)? {
             return Err(Error::Corrupt(path));
         }
         dest.sync_all().at(&path)?;
@@ -187,6 +199,6 @@ pub(super) fn copy(
         stage::record(temp, !clip, &data)?;
         #[cfg(test)]
         tests::interrupt(to, "info");
-        Ok(())
+        if alone { watch.call() } else { Ok(()) }
     })
 }
