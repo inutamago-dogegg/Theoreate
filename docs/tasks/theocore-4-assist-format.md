@@ -32,4 +32,4 @@ feature `assist`。`assist::Codex` が `Provider` を実装する。
 - `Once` は会話を残さない。`New` は `Conversation` で番号を受け取り、`Resume(id)` に UUID を渡して続ける。
 - 実行場所・版・認証は Missing、Outdated、Login。上限は Limit(戻る Unix 秒が不明なら None)。通信・時間切れ・途中終了は Offline、Timeout、Interrupted。設定・作業場所・返事の形は Settings、Storage、InvalidReply。Isolation の直前に Blocked を一度だけ送り、記録には残さない。sent は送信後に気づいたかを表す。
 - Windows では、子を生まれた時からジョブに入れ、標準入出力だけを渡す。親がどの時点で落ちても子は残らない。Unix で別のプロセスグループへ離れた子は監視の対象外。
-- 試験は偽の Codex で行う。本物の Codex での確かめ(`tests/assist_real.rs`)は手動で、まだ行っていない。
+- 試験は偽の Codex で行う。本物の Codex での確かめ(`tests/assist_real.rs`)は手動で流す。2026-12-27 に Windows で、形を決めた短い返事と控え、調べもの、取りやめ、会話の続きを一回ずつ確かめた。取りやめは0.3秒以内に終わり、子は残らず、利用者の `config.toml` は変わらなかった。Linux と macOS では、本物をまだ確かめていない。

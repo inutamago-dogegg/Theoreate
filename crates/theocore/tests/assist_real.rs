@@ -8,7 +8,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use theocore::assist::{Codex, Conversation, Event, Request, Settings, State, start};
+use theocore::assist::{Codex, Conversation, End, Event, Request, Settings, State, reopen, start};
 fn hash(path: &Path) -> Option<Vec<u8>> {
     match fs::read(path) {
         Ok(bytes) => Some(Sha256::digest(bytes).to_vec()),
@@ -16,12 +16,26 @@ fn hash(path: &Path) -> Option<Vec<u8>> {
         Err(_) => panic!("設定を確認できません"),
     }
 }
+/// 自分が始めた Codex が、残っていないかを数える。
+#[cfg(windows)]
+fn children() -> usize {
+    let list = format!(
+        "@(Get-CimInstance Win32_Process -Filter \"ParentProcessId={}\" | Where-Object Name -eq 'codex.exe').Count",
+        std::process::id()
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &list])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}
 fn ask(c: &Arc<Codex>, r: Request, cancel: bool) -> (String, String) {
     let began = Instant::now();
     let mut t = start(c.clone(), r);
     let mut id = String::new();
     let mut answer = String::new();
     let mut usage = 0;
+    let mut cancelled = None;
     let mut kinds = vec![];
     loop {
         assert!(began.elapsed() < Duration::from_secs(1250));
@@ -33,12 +47,14 @@ fn ask(c: &Arc<Codex>, r: Request, cancel: bool) -> (String, String) {
             Event::State(s) => match s {
                 State::Accepted => {
                     if cancel {
+                        cancelled.get_or_insert_with(Instant::now);
                         t.cancel()
                     }
                     "Accepted"
                 }
                 State::Waiting => {
                     if cancel {
+                        cancelled.get_or_insert_with(Instant::now);
                         t.cancel()
                     }
                     "Waiting"
@@ -78,6 +94,10 @@ fn ask(c: &Arc<Codex>, r: Request, cancel: bool) -> (String, String) {
             } else {
                 e == Event::Finished
             });
+            if let Some(at) = cancelled {
+                eprintln!("取りやめ {:?}", at.elapsed());
+                assert!(at.elapsed() < Duration::from_secs(3));
+            }
             return (id, answer);
         }
     }
@@ -109,12 +129,26 @@ fn real_codex() {
         r.schema = Some(
             json!({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}),
         );
+        let keep = dir.join("reply.jsonl");
+        r.keep = Some(keep.clone());
         let (_, reply) = ask(&c, r, false);
+        #[cfg(windows)]
+        assert_eq!(children(), 1, "待機中の一つ");
         assert!(serde_json::from_str::<serde_json::Value>(&reply).is_ok_and(|v| v["n"] == 5));
+        let kept = reopen(&keep).unwrap();
+        assert!(kept.replies.last() == Some(&reply));
+        assert!(kept.end == Some(End::Finished) && !kept.damaged);
         let mut r = request("ウェブで調べ、東京タワーの高さをメートルで一言で答えてください。");
         r.research = true;
         assert!(ask(&c, r, false).1.contains("333"));
         ask(&c, request("1から100まで順に書いてください。"), true);
+        #[cfg(windows)]
+        {
+            let end = Instant::now();
+            while children() > 0 {
+                assert!(end.elapsed() < Duration::from_secs(5), "子が残った");
+            }
+        }
         let mut r = request("6桁の数字を一つ選び、数字だけで答えてください。");
         r.conversation = Conversation::New;
         let (id, answer) = ask(&c, r, false);
