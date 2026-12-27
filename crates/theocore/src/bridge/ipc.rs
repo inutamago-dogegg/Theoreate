@@ -316,9 +316,8 @@ pub fn route<T: Tool>(work: &Path, r: &Request) -> Result<Value> {
         match Owner::acquire(&path, Duration::ZERO) {
             Ok(owner) => {
                 let mut tool = T::open(&path)?;
-                let result = owner.run(&mut tool, r);
-                while owner.poll(&mut tool, Duration::from_millis(35)) && start.elapsed() < WAIT {}
-                return result;
+                // ほかの依頼は始めずに返す。引き受けると、自分の返事が相手の長い処理を待つ。
+                return owner.run(&mut tool, r);
             }
             Err(Error::Busy) if start.elapsed() < WAIT => thread::sleep(POLL),
             Err(e) => return Err(e),
