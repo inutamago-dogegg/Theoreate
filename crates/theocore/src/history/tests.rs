@@ -30,6 +30,88 @@ fn view() -> String {
 }
 
 #[test]
+fn later_damage_reaches_the_store() {
+    let (dir, s, h) = setup();
+    let id = h.named(&s, "先".into()).unwrap();
+    let path = h.0.dir.join(format!("{id}.point"));
+    drop((s, h));
+    // 大きさと更新時刻が同じまま壊れた形。
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    let mut s = open(&dir).unwrap();
+    s.save(data(true)).unwrap();
+    let (_h, _) = s.history(Options::default());
+    let start = std::time::Instant::now();
+    let warning = loop {
+        if let Some(e) = s.take_warning() {
+            break e;
+        }
+        assert!(start.elapsed().as_secs() < 10);
+        thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(matches!(warning, Error::Corrupt(_)));
+    assert!(s.take_warning().is_none());
+}
+
+// ほかのプログラムがファイルを開いていて入れ替えを断られても、中身が残り、続きから進める。
+#[cfg(windows)]
+#[test]
+fn refused_replacement_keeps_everything() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for name in ["project.json", "index", "labels", "state.json"] {
+        let (dir, mut s, h) = setup();
+        let first = h.named(&s, "先".into()).unwrap();
+        s.save(data(true)).unwrap();
+        let seen = s.stamp();
+        h.restore(&mut s, &seen, &first).unwrap();
+        assert!(s.take_warning().is_none());
+        let path = match name {
+            "project.json" => dir.join(name),
+            "state.json" => h.0.dir.parent().unwrap().join(name),
+            _ => h.0.dir.join(name),
+        };
+        let before = rows(&h).len();
+        let held = File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let mut refused = s.save(data(true)).is_err();
+        refused |= h.named(&s, "後".into()).is_err();
+        let seen = s.stamp();
+        refused |= h.restore(&mut s, &seen, &first).is_err();
+        refused |= s.take_warning().is_some();
+        assert!(refused, "{name}");
+        drop(held);
+        drop((s, h));
+
+        let mut s = open(&dir).unwrap();
+        assert!([data(false), data(true)].contains(s.raw()), "{name}");
+        let (h, choice) = s.history(Options::default());
+        assert_eq!(choice, Choice::Recorded, "{name}");
+        assert!(s.take_warning().is_none(), "{name}");
+        s.save(data(true)).unwrap();
+        let last = h.named(&s, "次".into()).unwrap();
+        let mut r = h.reader().unwrap();
+        let list = r.list();
+        assert!(list.len() >= before);
+        for e in list {
+            e.point.unwrap();
+            r.read(&e.id, None).unwrap();
+        }
+        assert_eq!(&r.read(&last, None).unwrap(), s.raw());
+        let seen = s.stamp();
+        h.restore(&mut s, &seen, &first).unwrap();
+        assert_eq!(s.raw(), &data(false), "{name}");
+    }
+}
+
+#[test]
 fn raw_restore_and_old_writer() {
     let (dir, mut s, h) = setup();
     let first = h.named(&s, "先".into()).unwrap();

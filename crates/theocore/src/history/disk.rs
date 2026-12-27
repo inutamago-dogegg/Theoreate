@@ -131,14 +131,29 @@ pub(super) struct Disk {
 
 impl Disk {
     pub fn scan(dir: &Path, fresh: bool) -> Result<Self> {
-        Self::scan_inner(dir, fresh, false)
+        Self::scan_inner(dir, fresh, false, None)
     }
 
     pub(super) fn snapshot(dir: &Path) -> Result<Self> {
-        Self::scan_inner(dir, false, true)
+        Self::scan_inner(dir, false, true, None)
     }
 
-    fn scan_inner(dir: &Path, fresh: bool, reading: bool) -> Result<Self> {
+    pub(super) fn verification_names(&self) -> Vec<String> {
+        self.catalog.inventory.keys().cloned().collect()
+    }
+
+    pub(super) fn scan_inner(
+        dir: &Path,
+        fresh: bool,
+        reading: bool,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        let check = || {
+            if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(Error::Stopped);
+            }
+            Ok(())
+        };
         local(
             dir.parent()
                 .ok_or_else(|| Error::Invalid(dir.display().to_string()))?,
@@ -147,6 +162,7 @@ impl Disk {
         let mut d = Self::default();
         let mut inventory = BTreeMap::new();
         for e in fs::read_dir(dir).at(dir)? {
+            check()?;
             let e = e.at(dir)?;
             let Ok(name) = e.file_name().into_string() else {
                 continue;
@@ -206,6 +222,7 @@ impl Disk {
             }
         }
         for name in inventory.keys().filter(|n| n.ends_with(".pack")) {
+            check()?;
             let id = name.strip_suffix(".pack").unwrap();
             if retained.contains(id) {
                 continue;
@@ -224,6 +241,7 @@ impl Disk {
             }
         }
         for name in inventory.keys().filter(|n| n.ends_with(".point")) {
+            check()?;
             let id = name.strip_suffix(".point").unwrap();
             if unchanged(name) {
                 if old.broken.contains(id) {
@@ -410,6 +428,16 @@ impl Disk {
 
     pub fn get(&mut self, dir: &Path, id: &str, names: Option<&BTreeSet<String>>) -> Result<Files> {
         let p = self.point(dir, id)?;
+        self.contents(dir, &p, names)
+    }
+
+    pub(super) fn contents(
+        &mut self,
+        dir: &Path,
+        p: &Point,
+        names: Option<&BTreeSet<String>>,
+    ) -> Result<Files> {
+        let id = p.id.as_str();
         let mut groups: BTreeMap<&str, Vec<(&String, &String)>> = BTreeMap::new();
         for (name, hash) in &p.files {
             if names.is_none_or(|s| s.contains(name)) {

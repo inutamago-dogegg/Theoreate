@@ -630,16 +630,7 @@ fn unreadable_last_point_is_recorded_again() {
     let last = h.save(&raw("今"), Reason::Auto, None).unwrap();
     // 大きさと更新時刻が同じまま、中身だけ壊れた形。
     let path = h.0.dir.join(format!("{last}.point"));
-    let time = fs::metadata(&path).unwrap().modified().unwrap();
-    let mut bytes = fs::read(&path).unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    fs::write(&path, bytes).unwrap();
-    fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(time)
-        .unwrap();
+    damage(&path);
     let again = h.save(&raw("今"), Reason::Auto, None).unwrap();
     assert_ne!(again, last);
     let mut r = h.reader().unwrap();
@@ -731,7 +722,11 @@ fn add_with_broken_points() {
     for id in [&newer, &collision, &last] {
         let path = h.0.dir.join(format!("{id}.point"));
         let original = fs::read(&path).ok();
-        fs::write(&path, b"?").unwrap();
+        if original.is_some() {
+            damage(&path);
+        } else {
+            fs::write(&path, b"?").unwrap();
+        }
         assert!(matches!(
             h.add(None, request),
             Err(BranchError::History(Error::Corrupt(bad))) if bad == *id
@@ -1001,12 +996,18 @@ fn object_events_across_branches_and_damage() {
     let branch = fork.restored.after.clone();
     fork.done().unwrap();
     // 分けただけでは出ず、その案で変えたときだけ出る。
-    let ids = |key| -> Vec<_> {
-        h.reader()
-            .unwrap()
-            .object_history(key, split_objects)
-            .map(|e| e.id)
-            .collect()
+    let names = BTreeSet::from(["draft".to_owned()]);
+    let ids = |key: &str| -> Vec<_> {
+        let collect = |filter: Option<&BTreeSet<String>>| {
+            h.reader()
+                .unwrap()
+                .object_history(key, filter, split_objects)
+                .map(|e| (e.id, e.branch, e.value.map_err(|e| format!("{e:?}"))))
+                .collect::<Vec<_>>()
+        };
+        let all = collect(None);
+        assert_eq!(all, collect(Some(&names)));
+        all.into_iter().map(|e| e.0).collect()
     };
     assert_eq!(ids("a"), [&back, &deleted, &first].map(String::clone));
     let changed = h.save(&raw("a=3"), Reason::Auto, None).unwrap();
@@ -1022,7 +1023,7 @@ fn object_events_across_branches_and_damage() {
     fs::write(&path, bytes).unwrap();
     fs::write(h.0.dir.join(format!("{bad}.point")), b"?").unwrap();
     let mut r = h.reader().unwrap();
-    let mut events = r.object_history("a", split_objects);
+    let mut events = r.object_history("a", None, split_objects);
     assert_eq!(events.next().unwrap().branch, Some(branch));
     let rest: Vec<_> = events.collect();
     assert_eq!(
@@ -1167,4 +1168,144 @@ fn branch_timing() {
     .unwrap();
     p.done().unwrap();
     eprintln!("移動 {:?}", start.elapsed());
+}
+
+fn damage(path: &Path) {
+    let time = fs::metadata(path).unwrap().modified().unwrap();
+    let mut bytes = fs::read(path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(path, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+fn wait_for_check(h: &History) {
+    let start = Instant::now();
+    while !h.0.verification.finished() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn cached_damage_is_reported_once() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    let id = h.branch().unwrap();
+    h.save(&raw("今"), Reason::Auto, None).unwrap();
+    damage(&h.0.dir.join(format!("{id}.point")));
+    let next = history(&dir.0);
+    assert_eq!(next.open(&raw("今"), None).unwrap(), Choice::Matching);
+    wait_for_check(&next);
+    assert!(matches!(next.take_warning(), Some(Error::Corrupt(_))));
+    assert!(next.take_warning().is_none());
+    assert!(next.reader().unwrap().list()[0].point.is_err());
+}
+
+#[test]
+fn verification_ignores_added_and_pruned_points() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    for i in 0..8 {
+        h.save(&raw(&i.to_string()), Reason::Auto, None).unwrap();
+    }
+    let next = History::new(&h.0.dir, |_| false, Options::default());
+    let pause = next.0.verification.pause();
+    next.open(&raw("7"), None).unwrap();
+    next.save(&raw("追加"), Reason::Auto, None).unwrap();
+    assert!(next.prune(0).unwrap() > 0);
+    drop(pause);
+    wait_for_check(&next);
+    assert!(next.take_warning().is_none());
+}
+
+#[test]
+fn last_handle_releases_files() {
+    let dir = Temp::new();
+    let path = dir.0.join("作品");
+    fs::create_dir(&path).unwrap();
+    let h = history(&path);
+    h.open(&raw("元"), None).unwrap();
+    for i in 0..16 {
+        h.save(&raw(&i.to_string()), Reason::Auto, None).unwrap();
+    }
+    drop(h);
+    let next = history(&path);
+    next.open(&raw("15"), None).unwrap();
+    let other = next.clone();
+    drop(next);
+    drop(other);
+    let moved = dir.0.join("移動");
+    fs::rename(path, &moved).unwrap();
+    fs::remove_dir_all(moved).unwrap();
+}
+
+#[test]
+fn unchanged_selection_skips_split_but_checks_points() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    let mut files = raw("元");
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        files.insert("other".into(), i.to_string());
+        ids.push(h.save(&files, Reason::Auto, None).unwrap());
+    }
+    let names = BTreeSet::from(["draft".into(), "missing".into()]);
+    let mut calls = 0;
+    let count = h
+        .reader()
+        .unwrap()
+        .object_history("draft", Some(&names), |input| {
+            calls += 1;
+            assert_eq!(input, &raw("元"));
+            Ok(input.clone())
+        })
+        .count();
+    assert_eq!((count, calls), (1, 1));
+    let mut reader = h.reader().unwrap();
+    fs::remove_file(h.0.dir.join(format!("{}.point", ids[1]))).unwrap();
+    damage(&h.0.dir.join(format!("{}.point", ids[3])));
+    let failures: Vec<_> = reader
+        .object_history("draft", Some(&names), |f| Ok(f.clone()))
+        .filter(|e| e.value.is_err())
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(failures, [ids[3].clone(), ids[1].clone()]);
+}
+#[test]
+fn busy_check_defers_repair_until_read() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    let id = h.branch().unwrap();
+    h.save(&raw("今"), Reason::Auto, None).unwrap();
+    damage(&h.0.dir.join(format!("{id}.pack")));
+    let next = history(&dir.0);
+    let pause = next.0.verification.pause();
+    next.open(&raw("今"), None).unwrap();
+    let lock = h.lock().unwrap();
+    drop(pause);
+    wait_for_check(&next);
+    assert!(matches!(next.take_warning(), Some(Error::Corrupt(_))));
+    assert!(next.take_warning().is_none());
+    drop(lock);
+    assert!(next.reader().unwrap().list()[0].point.is_err());
+    assert!(h.reader().unwrap().list()[0].point.is_err());
+}
+
+#[test]
+fn healthy_snapshot_has_no_warning() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    let next = history(&dir.0);
+    next.open(&raw("元"), None).unwrap();
+    wait_for_check(&next);
+    assert!(next.take_warning().is_none());
 }

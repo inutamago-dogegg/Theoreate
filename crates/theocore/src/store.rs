@@ -122,9 +122,12 @@ impl Store {
     pub fn on_step(&mut self, f: impl FnMut(usize) -> io::Result<()> + Send + 'static) {
         self.step = Some(Box::new(f));
     }
-    /// 保存とは別に履歴の失敗を受け取る。
+    /// 保存とは別に履歴の失敗を受け取る。開いた後の確認で見つかった壊れも、ここから届く。
     pub fn take_warning(&mut self) -> Option<Error> {
-        self.warning.take()
+        let warning = self.warning.take();
+        #[cfg(feature = "history")]
+        let warning = warning.or_else(|| self.history.as_ref()?.take_warning());
+        warning
     }
     fn finish(&mut self, patch: Patch, next: Files) {
         if patch.is_empty() {

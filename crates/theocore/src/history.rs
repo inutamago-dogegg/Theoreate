@@ -32,6 +32,7 @@ pub use objects::{Change, Hit, ObjectEvent, Occurrence, Search, SearchStep, Take
 mod locking;
 #[path = "history/maintenance.rs"]
 mod maintenance;
+mod verify;
 pub use maintenance::discard;
 #[cfg(all(test, feature = "store"))]
 #[path = "history/tests.rs"]
@@ -119,6 +120,7 @@ pub struct Restored {
 #[derive(Clone)]
 pub struct History(Arc<Session>);
 struct Session {
+    verification: verify::Verification,
     lock: Box<dyn Fn() -> Result<File> + Send + Sync>,
     ephemeral: fn(&str) -> bool,
     dir: PathBuf,
@@ -175,7 +177,7 @@ impl History {
     /// 履歴を置くフォルダと比較から除く名前を指定する。
     pub fn new(dir: &Path, ephemeral: fn(&str) -> bool, options: Options) -> Self {
         let path = dir.to_owned();
-        Self::with_lock(dir, ephemeral, options, move || {
+        Self::with_lock(dir, dir.join("lock"), ephemeral, options, move || {
             check_dir(&path)?;
             let lock = path.join("lock");
             local(&lock)?;
@@ -191,6 +193,7 @@ impl History {
     }
     pub(crate) fn with_lock(
         dir: &Path,
+        lock_path: PathBuf,
         ephemeral: fn(&str) -> bool,
         options: Options,
         lock: impl Fn() -> Result<File> + Send + Sync + 'static,
@@ -200,6 +203,7 @@ impl History {
             ephemeral,
             options,
             lock: Box::new(lock),
+            verification: verify::Verification::new(lock_path),
             branch: Mutex::new(None),
             last: Mutex::new(None),
             pending: Mutex::new(None),
@@ -220,10 +224,11 @@ impl History {
     }
     /// 下書きの印で未完の復元を照合し、開いた時点を残す。
     pub fn open(&self, raw: &Files, text: Option<&str>) -> Result<Choice> {
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         let mut choice = Choice::First;
         // 読めない記録は呼び出し側が原文を退避できるよう、ここでは書き換えない。
         self.open_locked(
+            lock,
             raw,
             Ok(text.and_then(|v| State::parse(v).ok())),
             &mut choice,
@@ -232,11 +237,13 @@ impl History {
     }
     pub(crate) fn open_locked(
         &self,
+        lock: File,
         raw: &Files,
         state: Result<Option<State>>,
         choice: &mut Choice,
     ) -> Result<()> {
-        let mut d = self.load(true)?;
+        let mut d = self.load(false)?;
+        let snapshot = d.verification_names();
 
         let recorded = state
             .as_ref()
@@ -250,19 +257,25 @@ impl History {
             && serial(&p.id).is_some()
             && Some(&p.id) == recorded
             && !d.catalog.points.iter().any(|q| q.id == p.id)
-            && d.catalog
-                .points
-                .iter()
-                .any(|q| Some(&q.id) == p.parent.as_ref() && q.files == p.files)
+            && d.catalog.points.iter().any(|q| {
+                Some(&q.id) == p.parent.as_ref()
+                    && d.point(&self.0.dir, &q.id)
+                        .is_ok_and(|parent| parent.files == p.files)
+            })
         {
             d.writable()?;
             self.publish(&mut d, &p)?;
         }
+        let mark = state::mark(&current);
         let points = &d.catalog.points;
         let branch = if let Some(b) = recorded.filter(|b| points.iter().any(|p| &p.branch == *b)) {
             *choice = Choice::Recorded;
             Some(b.clone())
-        } else if let Some(p) = points.iter().rev().find(|p| p.files == current) {
+        } else if let Some(p) = points
+            .iter()
+            .rev()
+            .find(|p| d.catalog.stamps[&p.id] == mark)
+        {
             *choice = Choice::Matching;
             Some(p.branch.clone())
         } else if let Some(p) = points.last() {
@@ -293,10 +306,18 @@ impl History {
         let warning = state.err();
         self.record(&mut d, raw, Reason::Opened, None)?;
 
+        drop(lock);
+        if d.warning.is_none() {
+            self.0.verification.start(&self.0.dir, snapshot)?;
+        }
         if let Some(e) = d.warning.or(warning) {
             return Err(e);
         }
         Ok(())
+    }
+    /// 開いた後の確認で見つかった失敗を一度だけ取り出す。
+    pub fn take_warning(&self) -> Option<Error> {
+        self.0.verification.take_warning()
     }
     /// 現在の案の番号を返す。
     pub fn branch(&self) -> Option<String> {
@@ -638,7 +659,7 @@ impl History {
             branch: self.branch(),
             dir: self.0.dir.clone(),
             ephemeral: self.0.ephemeral,
-            disk: Disk::snapshot(&self.0.dir)?,
+            disk: self.0.verification.snapshot(&self.0.dir)?,
         })
     }
 

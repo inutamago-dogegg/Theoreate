@@ -111,9 +111,11 @@ impl Reader {
 
     /// 案ごとに直前の値と比較する。案の最初は、分かれた元の時点と比べる。
     /// 元が残っていなければ変更として出す。反復子を保持すれば途中から再開できる。
+    /// names には対象を分けるのに必要な名前をすべて渡す。None は全件。
     pub fn object_history<'a>(
         &'a mut self,
         key: &'a str,
+        names: Option<&'a BTreeSet<String>>,
         mut split: impl FnMut(&Files) -> Result<Files> + 'a,
     ) -> impl Iterator<Item = ObjectEvent> + 'a {
         let mut heads = BTreeMap::new();
@@ -132,21 +134,64 @@ impl Reader {
             })
             .collect();
         let mut values = BTreeMap::new();
-        let mut read = move |id: &str| Ok(split(&self.read(id, None)?)?.remove(key));
+        let mut points = BTreeMap::new();
+        let mut last: Option<(Files, Option<String>)> = None;
         rows.into_iter().rev().filter_map(move |(entry, previous)| {
             let id = entry.id;
             let branch = entry.point.as_ref().ok().map(|p| p.branch.clone());
-            let value = entry
-                .point
-                .and_then(|_| values.remove(&id).unwrap_or_else(|| read(&id)));
+            let mut selected = None;
+            if let Some(names) = names
+                && entry.point.is_ok()
+            {
+                let load = |id: &str| -> Result<Point> {
+                    let mut p = self.disk.point(&self.dir, id)?;
+                    p.files.retain(|name, _| names.contains(name));
+                    Ok(p)
+                };
+                let current = points.remove(&id).unwrap_or_else(|| load(&id));
+                if let Some((prev, _)) = &previous {
+                    let older = points.entry(prev.clone()).or_insert_with(|| load(prev));
+                    if let (Ok(a), Ok(b)) = (&current, &*older)
+                        && a.files == b.files
+                    {
+                        return None;
+                    }
+                }
+                selected = Some(current);
+            }
+            let mut read = |id: &str, point: Option<&Point>| -> Result<Option<String>> {
+                let Some(point) = point else {
+                    return Ok(split(&self.read(id, None)?)?.remove(key));
+                };
+                if let Some((files, value)) = &last
+                    && *files == point.files
+                {
+                    return Ok(value.clone());
+                }
+                let value = split(&self.disk.contents(&self.dir, point, None)?)?.remove(key);
+                last = Some((point.files.clone(), value.clone()));
+                Ok(value)
+            };
+            let value = entry.point.and_then(|_| {
+                let point = selected.transpose()?;
+                values
+                    .remove(&id)
+                    .unwrap_or_else(|| read(&id, point.as_ref()))
+            });
             if let Ok(current) = &value {
                 if let Some((prev, within)) = previous {
-                    let older = read(&prev);
+                    let older = match points.get(&prev) {
+                        Some(Ok(p)) => read(&prev, Some(p)),
+                        Some(Err(_)) => Err(Error::Corrupt(prev.clone())),
+                        None => read(&prev, None),
+                    };
                     let same = match &older {
                         Ok(v) => v == current,
                         Err(_) => !within && current.is_none(),
                     };
-                    values.insert(prev, older);
+                    if names.is_none() {
+                        values.insert(prev, older);
+                    }
                     if same {
                         return None;
                     }

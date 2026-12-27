@@ -7,6 +7,7 @@ impl Store {
         let layout = self.layout;
         let h = History::with_lock(
             &self.root.join(self.internal("history")),
+            self.root.join(layout.workspace).join("lock"),
             layout.ephemeral,
             options,
             move || Store::empty(&root, layout)?.acquire(),
@@ -15,7 +16,7 @@ impl Store {
         let result = h
             .check_busy()
             .and_then(|()| self.resume())
-            .and_then(|_lock| h.open_locked(self.raw(), self.read_state(), &mut choice));
+            .and_then(|lock| h.open_locked(lock, self.raw(), self.read_state(), &mut choice));
         if choice == Choice::Recorded {
             self.branch = BranchStatus::Recorded
         } else if self.branch != BranchStatus::Newer {

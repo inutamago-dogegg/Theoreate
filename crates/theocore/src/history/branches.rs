@@ -235,15 +235,7 @@ impl History {
             body,
             raw,
         } = request;
-        let mut d = self.load(false)?;
-        // 依頼の確定は写しだけで判断しない。
-        for i in 0..d.catalog.points.len() {
-            let p = &d.catalog.points[i];
-            if p.reason == Reason::Added {
-                let full = d.point(&self.0.dir, &p.id)?;
-                d.catalog.points[i] = full;
-            }
-        }
+        let mut d = self.load(true)?;
         d.writable()?;
         let body = format!("sha256:{}", digest(body));
         if let Some(reply) = d.added(id, Some(&body), Some(branch))? {

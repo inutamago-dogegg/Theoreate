@@ -123,19 +123,23 @@ fn thousand_cards() {
     show("一覧", list);
     let mut branches = Vec::new();
     let mut history = Vec::new();
+    let mut filtered = Vec::new();
+    let card_names = ["cards/5.md".to_owned()].into();
     let mut search = Vec::new();
     let allowed = raw.keys().cloned().collect();
     for _ in 0..3 {
         timed(&mut branches, || h.reader().unwrap().branches());
-        timed(&mut history, || {
-            for event in h
-                .reader()
-                .unwrap()
-                .object_history("cards/5.md", |files| Ok(files.clone()))
-            {
-                event.value.unwrap();
-            }
-        });
+        for (times, names) in [(&mut filtered, Some(&card_names)), (&mut history, None)] {
+            timed(times, || {
+                for event in h
+                    .reader()
+                    .unwrap()
+                    .object_history("cards/5.md", names, |files| Ok(files.clone()))
+                {
+                    event.value.unwrap();
+                }
+            });
+        }
         timed(&mut search, || {
             for hit in h
                 .reader()
@@ -147,7 +151,8 @@ fn thousand_cards() {
         });
     }
     show("案の一覧", branches);
-    show("一枚の履歴", history);
+    show("一枚の履歴（名前を指定）", filtered);
+    show("一枚の履歴（全件）", history);
     show("過去の検索", search);
     fs::rename(place.join("index"), place.join("index.off")).unwrap();
     let mut rebuilt = Vec::new();
