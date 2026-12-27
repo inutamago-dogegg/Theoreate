@@ -147,7 +147,7 @@ impl Store {
         loop {
             let dest = path.with_file_name(format!("damaged-state-{index}.json"));
             if local(&dest)?.is_none() {
-                patient(&path, || fs::rename(&path, &dest)).at(&path)?;
+                patient::rename(&path, &dest).at(&path)?;
                 #[cfg(unix)]
                 sync::directory(path.parent().unwrap()).at(&path)?;
                 return Ok(());

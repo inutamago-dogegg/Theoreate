@@ -26,7 +26,7 @@ pub(super) fn unique<'a>(keys: impl Iterator<Item = &'a String>) -> Result<()> {
     Ok(())
 }
 fn remove(p: &Path) -> Result<()> {
-    match patient(p, || fs::remove_file(p)) {
+    match patient::remove(p) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r.at(p),
     }
@@ -171,7 +171,7 @@ impl Store {
         step()?;
         stage(&tmp, &json(p))?;
         step()?;
-        patient(&log, || fs::rename(&tmp, &log)).at(&log)?;
+        patient::rename(&tmp, &log).at(&log)?;
         *committed = true;
         #[cfg(unix)]
         sync_parents(&self.root, p, &log)?;
@@ -190,7 +190,7 @@ impl Store {
             if let Some(data) = v {
                 stage(tmp, data)?;
                 step()?;
-                patient(&dest, || fs::rename(tmp, &dest)).at(&dest)?;
+                patient::rename(tmp, &dest).at(&dest)?;
             } else {
                 remove(&dest)?;
             }

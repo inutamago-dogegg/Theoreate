@@ -1,5 +1,5 @@
 //! 作品の名前、置き場所、一覧、ごみ箱、設定。
-use crate::patient::patient;
+use crate::patient;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::HashSet,
@@ -195,7 +195,7 @@ pub fn load_settings<T: Default + DeserializeOwned>(
     }
     let backup = file.with_file_name(format!("settings.broken-{}.json", stamp()));
     drop(fs::File::create_new(&backup)?);
-    if let Err(e) = patient(file, || fs::rename(file, &backup)) {
+    if let Err(e) = patient::rename(file, &backup) {
         let _ = fs::remove_file(backup);
         return Err(e);
     }
@@ -210,7 +210,7 @@ pub fn save_settings<T: Serialize>(file: &Path, value: &T) -> io::Result<()> {
     let written = f.write_all(&bytes).and_then(|()| f.sync_all());
     drop(f);
     written
-        .and_then(|()| patient(file, || fs::rename(&tmp, file)))
+        .and_then(|()| patient::rename(&tmp, file))
         .inspect_err(|_| {
             let _ = fs::remove_file(tmp);
         })?;

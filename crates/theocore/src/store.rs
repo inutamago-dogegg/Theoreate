@@ -1,5 +1,5 @@
 //! 作品の文字ファイルをまとめて確定し、開くときに未完了の保存を続ける。
-use crate::patient::patient;
+use crate::patient;
 #[cfg(unix)]
 use crate::sync;
 use std::{
