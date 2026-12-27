@@ -180,25 +180,33 @@ fn thousand_cards() {
     show("戻す用意", prepare);
     show("済んだ", done);
 
-    for (name, interval) in [
+    // PCの混み具合を等しく受けるよう、三つを交互に保存する。
+    let mut runs: Vec<_> = [
         ("履歴なし", None),
         ("履歴あり(10分ごと)", Some(600_000)),
         ("履歴あり(毎回)", Some(0)),
-    ] {
+    ]
+    .into_iter()
+    .map(|(name, interval)| {
         let dir = Temp::new(name);
         let mut s = Store::create(&dir.0, LAYOUT, raw.clone()).unwrap();
         let history = interval.map(|n| s.history(every(n)).0);
         assert!(s.take_warning().is_none());
         let w = Writer::start(s).unwrap();
-        let (mut one, mut second) = (Vec::new(), Vec::new());
-        for i in 0..30 {
-            std::thread::sleep(Duration::from_millis(400));
-            edit(&mut raw, name, i * 2);
-            timed(&mut one, || w.save(raw.clone()).unwrap().wait()).unwrap();
+        (name, dir, history, w, raw.clone(), Vec::new(), Vec::new())
+    })
+    .collect();
+    for i in 0..30 {
+        for (name, _, _, w, raw, one, second) in &mut runs {
+            edit(raw, name, i * 2);
+            timed(one, || w.save(raw.clone()).unwrap().wait()).unwrap();
             // 直後の保存は、前の自動の記録が終わるのを待つことがある。
-            edit(&mut raw, name, i * 2 + 1);
-            timed(&mut second, || w.save(raw.clone()).unwrap().wait()).unwrap();
+            edit(raw, name, i * 2 + 1);
+            timed(second, || w.save(raw.clone()).unwrap().wait()).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
         }
+    }
+    for (name, _dir, history, w, _, one, second) in runs {
         w.close().unwrap();
         if let Some(h) = history {
             println!("{name} 時点 {}個", h.reader().unwrap().list().len());

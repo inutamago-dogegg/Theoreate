@@ -5,6 +5,13 @@ pub mod bridge;
 pub mod history;
 #[cfg(any(feature = "store", feature = "works"))]
 mod name;
+#[cfg(any(
+    feature = "bridge",
+    feature = "history",
+    feature = "store",
+    feature = "works"
+))]
+mod patient;
 #[cfg(any(feature = "store", feature = "history", feature = "bridge"))]
 #[cfg_attr(not(any(feature = "store", feature = "history")), allow(dead_code))]
 mod shared;
