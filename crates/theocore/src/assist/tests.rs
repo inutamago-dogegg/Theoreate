@@ -4,7 +4,6 @@ use std::time::Duration as D;
 use std::{
     fs,
     io::{self, Write},
-    path::Path,
     process::Command,
     sync::atomic::AtomicUsize,
 };
