@@ -499,7 +499,7 @@ fn wording() {
         State::Writing,
         State::Waiting,
     ] {
-        check(&state.words(), false);
+        check(&state.words(), true);
     }
     use Failure::*;
     for reason in [
@@ -512,14 +512,15 @@ fn wording() {
         Timeout,
         Interrupted,
         InvalidReply,
-        Isolation,
+        Isolation { sent: false },
+        Isolation { sent: true },
         Storage,
         Busy,
         Settings,
     ] {
         let words = reason.words(true, None);
         check(&words.what, false);
-        check(&words.next, matches!(reason, Limit(_)));
+        check(words.next.as_deref().unwrap(), matches!(reason, Limit(_)));
         check(&words.kept.unwrap(), false);
         assert!(reason.words(false, None).kept.is_none());
     }
@@ -527,10 +528,13 @@ fn wording() {
         Limit(Some(1))
             .words(false, Some("12:34"))
             .next
+            .unwrap()
             .contains("12:34")
     );
     for w in [cancelled_words(true), not_kept_words()] {
         check(&w.what, false);
-        check(&w.next, false);
+        if let Some(next) = &w.next {
+            check(next, false);
+        }
     }
 }

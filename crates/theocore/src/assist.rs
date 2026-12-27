@@ -89,7 +89,11 @@ pub enum Failure {
     Timeout,
     Interrupted,
     InvalidReply,
-    Isolation,
+    /// 道具を外せない。`sent` は、作品の文を送った後に気づいて止めたか。
+    Isolation {
+        sent: bool,
+    },
+    /// 作業用のファイルを作れない。返事を残せないだけの時は Event::NotKept。
     Storage,
     Busy,
     Settings,
