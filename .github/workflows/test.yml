@@ -50,3 +50,6 @@ jobs:
             cargo test -p theocore --features $f --locked --no-fail-fast || failed=1
           done
           exit $failed
+      - name: 実際のごみ箱へ入れて戻す試験
+        if: ${{ !cancelled() }}
+        run: cargo test -p theocore --features works --locked --lib works:: -- --ignored --test-threads=1

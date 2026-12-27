@@ -165,7 +165,11 @@ fn send(path: &Path) -> Outcome {
  return ObjC.unwrap(dest[0].path);
  }"#,"--"]).arg(path).output()?;
     if !output.status.success() {
-        return Err(MoveIssue::Other(io::Error::other(output.status)));
+        return Err(MoveIssue::Other(io::Error::other(format!(
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))));
     }
     let value = String::from_utf8(output.stdout).map_err(io::Error::other)?;
     let item = PathBuf::from(value.strip_suffix('\n').unwrap_or(&value));
