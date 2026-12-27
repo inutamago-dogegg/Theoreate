@@ -79,6 +79,7 @@
 - 同じパソコンの同じ利用者だけがつなげる。
 
 ### assist、shelf、keys
+- 詳しい依頼は [assist](tasks/theocore-4-assist.md) と [shelf](tasks/theocore-5-shelf.md)。
 - assist と shelf は、Theopuzzleで独立した部品として作っているものを受け取り、上の表の足りない所を合わせてから共通にする。
 - keys は、Theopuzzleの操作の一覧が固まってから取り出す。シリーズ共通の配列を既定にし、選べて、変えられる(Theorenderer D49の確定)。
 
