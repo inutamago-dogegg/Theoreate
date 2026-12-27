@@ -1,3 +1,4 @@
+use crate::patient::patient;
 #[cfg(unix)]
 use crate::sync;
 use std::{
@@ -185,7 +186,7 @@ pub fn replace_file(path: &Path, expected: Option<&[u8]>, new: &[u8]) -> Result<
     if expected.is_none() {
         publish(&tmp.0, path, |src, dst| fs::hard_link(src, dst))?;
     } else {
-        fs::rename(&tmp.0, path).at(path)?;
+        patient(path, || fs::rename(&tmp.0, path)).at(path)?;
     }
     #[cfg(unix)]
     {
@@ -205,7 +206,7 @@ fn publish(
         }
         Err(_) => {
             verify(path, None)?;
-            fs::rename(tmp, path).at(path)
+            patient(path, || fs::rename(tmp, path)).at(path)
         }
         Ok(()) => Ok(()),
     }

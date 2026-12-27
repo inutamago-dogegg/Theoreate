@@ -62,7 +62,7 @@ impl Store {
                 return Err(Error::Corrupt(name));
             }
         } else {
-            fs::rename(&tmp.0, &dest).at(&dest)?;
+            patient(&dest, || fs::rename(&tmp.0, &dest)).at(&dest)?;
             #[cfg(unix)]
             sync::directory(&folder).at(&folder)?;
         }
@@ -100,7 +100,7 @@ impl Store {
             let p = e.path();
             let m = p.symlink_metadata().at(&p)?;
             if m.is_file() && !m.is_symlink() {
-                fs::remove_file(&p).at(&p)?;
+                patient(&p, || fs::remove_file(&p)).at(&p)?;
                 count += 1;
             }
         }
