@@ -9,6 +9,10 @@ struct State {
     warning: Mutex<Option<Error>>,
     #[cfg(test)]
     gate: Mutex<()>,
+    #[cfg(test)]
+    read: AtomicBool,
+    #[cfg(test)]
+    before_lock: Mutex<()>,
 }
 
 pub(super) struct Verification {
@@ -54,19 +58,29 @@ impl Verification {
         if !self.state.repair.load(Ordering::Acquire) {
             return Disk::snapshot(dir);
         }
-        if let Some(_lock) = try_lock(&self.lock)? {
-            let disk = Disk::scan(dir, true)?;
-            if disk.index(dir).is_ok() {
-                self.state.repair.store(false, Ordering::Release);
-            }
-            return Ok(disk);
+        let mut disk = Disk::scan(dir, true)?;
+        if let Some(_lock) = try_lock(&self.lock)?
+            && disk.repair(dir).unwrap_or(false)
+        {
+            self.state.repair.store(false, Ordering::Release);
         }
-        Disk::scan(dir, true)
+        Ok(disk)
     }
 
     #[cfg(test)]
     pub(super) fn pause(&self) -> std::sync::MutexGuard<'_, ()> {
         self.state.gate.lock().unwrap()
+    }
+
+    /// 読み直しを終え、ロックを取る直前で止める。
+    #[cfg(test)]
+    pub(super) fn pause_before_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.state.before_lock.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_read(&self) -> bool {
+        self.state.read.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -127,18 +141,25 @@ impl State {
             {
                 continue;
             }
-            let Some(_lock) = try_lock(lock)? else {
+            // 保存を待たせないよう、読み直してから、写しを書く間だけロックする。
+            let mut disk = Disk::scan_inner(dir, true, false, Some(&self.stop))?;
+            #[cfg(test)]
+            {
+                self.read.store(true, Ordering::Release);
+                drop(self.before_lock.lock().unwrap());
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let repaired = match try_lock(lock)? {
+                Some(_lock) => disk.repair(dir).unwrap_or(false),
+                None => false,
+            };
+            if !repaired {
                 self.repair.store(true, Ordering::Release);
                 return Err(error);
-            };
-            let disk = Disk::scan_inner(dir, true, false, Some(&self.stop))?;
-            if !self.stop.load(Ordering::Relaxed) {
-                disk.index(dir)?;
             }
-            if let Some(e) = disk.warning {
-                return Err(e);
-            }
-            break;
+            return disk.warning.map_or(Ok(()), Err);
         }
         Ok(())
     }

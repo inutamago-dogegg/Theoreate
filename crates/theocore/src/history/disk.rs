@@ -116,6 +116,36 @@ pub(super) struct Catalog {
     inventory: BTreeMap<String, (u64, u128)>,
 }
 
+/// 時点と束の名前、大きさ、更新時刻。
+fn inventory(dir: &Path) -> Result<BTreeMap<String, (u64, u128)>> {
+    let mut found = BTreeMap::new();
+    for e in fs::read_dir(dir).at(dir)? {
+        let e = e.at(dir)?;
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        let Some((id, "point" | "pack")) = name.rsplit_once('.') else {
+            continue;
+        };
+        if serial(id).is_none() {
+            continue;
+        }
+        let m = match e.path().symlink_metadata() {
+            // 名前を集めた後に間引かれた。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            m => m.at(dir)?,
+        };
+        let time = m
+            .modified()
+            .at(dir)?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        found.insert(name, (m.len(), time));
+    }
+    Ok(found)
+}
+
 #[derive(Default)]
 pub(super) struct Disk {
     pub catalog: Catalog,
@@ -160,27 +190,12 @@ impl Disk {
         )?;
         local(dir)?;
         let mut d = Self::default();
-        let mut inventory = BTreeMap::new();
-        for e in fs::read_dir(dir).at(dir)? {
-            check()?;
-            let e = e.at(dir)?;
-            let Ok(name) = e.file_name().into_string() else {
-                continue;
-            };
-            let Some((id, "point" | "pack")) = name.rsplit_once('.') else {
-                continue;
-            };
-            let Some(n) = serial(id) else { continue };
-            d.catalog.last = d.catalog.last.max(n);
-            let m = e.path().symlink_metadata().at(dir)?;
-            let time = m
-                .modified()
-                .at(dir)?
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            inventory.insert(name, (m.len(), time));
-        }
+        let inventory = inventory(dir)?;
+        d.catalog.last = inventory
+            .keys()
+            .filter_map(|name| serial(name.rsplit_once('.')?.0))
+            .max()
+            .unwrap_or(0);
         let primary = labels(&dir.join("labels"));
         let backup = labels(&dir.join("labels.old"));
         for result in [&primary, &backup] {
@@ -317,6 +332,21 @@ impl Disk {
             intent: self.catalog.intent.clone(),
         };
         put(dir, "index", &encode("index", &copy))
+    }
+
+    /// ロックせずに読み直した結果で写しを直す。作品のロック中に呼ぶ。
+    /// 読み始めた後に時点か束が変わっていたら書かず、false を返す。
+    pub(super) fn repair(&mut self, dir: &Path) -> Result<bool> {
+        if inventory(dir)? != self.catalog.inventory {
+            return Ok(false);
+        }
+        // 読んでいる間に始まった復元の印を、古い値で消さない。
+        if let Ok(now) = decode::<Catalog>(&dir.join("index"), "index") {
+            self.catalog.intent = now.intent;
+            self.catalog.last = self.catalog.last.max(now.last);
+        }
+        self.index(dir)?;
+        Ok(true)
     }
 
     fn warn(&mut self, e: Error) {

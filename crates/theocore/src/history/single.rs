@@ -1300,6 +1300,40 @@ fn busy_check_defers_repair_until_read() {
 }
 
 #[test]
+fn saving_goes_on_during_the_check() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    let id = h.branch().unwrap();
+    h.save(&raw("今"), Reason::Auto, None).unwrap();
+    damage(&h.0.dir.join(format!("{id}.point")));
+    let next = history(&dir.0);
+    let pause = next.0.verification.pause_before_lock();
+    next.open(&raw("今"), None).unwrap();
+    let start = Instant::now();
+    while !next.0.verification.has_read() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let added = next.save(&raw("後"), Reason::Auto, None).unwrap();
+    let text = {
+        let p = next.prepare(&raw("後"), None, &added).unwrap();
+        p.state.clone()
+    };
+    drop(pause);
+    wait_for_check(&next);
+    assert!(matches!(next.take_warning(), Some(Error::Corrupt(_))));
+    let list = next.reader().unwrap().list();
+    assert!(list[0].point.is_err());
+    assert!(list.iter().any(|e| e.id == added && e.point.is_ok()));
+    // 読んでいる間に始まった復元も続けられる。
+    assert_eq!(
+        history(&dir.0).open(&raw("後"), Some(&text)).unwrap(),
+        Choice::Recorded
+    );
+}
+
+#[test]
 fn healthy_snapshot_has_no_warning() {
     let dir = Temp::new();
     let h = history(&dir.0);
