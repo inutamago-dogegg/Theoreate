@@ -20,8 +20,8 @@
 
 ## 約束
 
-1. **表。** ツールは操作ごとに、番号(`undo` など。一度決めたら変えない)、名前、探すための別の言い方、既定のキー(ないか、いくつか)、効く場面(全体か、画面の名前)を渡す。押せるかどうか、押せない理由、実行はツールが持つ。Theocoreは番号だけを返す。
-2. **共通の操作。** どのツールにもある操作の番号、名前、別の言い方、既定のキーは、Theocoreが一つ持つ。ツールは、使う物を番号で選ぶ。`common(id)` で取り出し、場面だけを変えられる。番号の重複、共通の名前、別の言い方、既定のキーの違いは表の誤り。
+1. **表。** ツールは操作ごとに、番号(`undo` など。一度決めたら変えない)、名前、探すための別の言い方、既定のキー(ないか、いくつか)、効く場面(全体か、画面の名前)を渡す。押せるかどうか、押せない理由、実行はツールが持つ。`find` は番号だけを返す。`all()` の名前はツールの名前。別の言い方はツールの分、共通の分、変更前の共通の名前の順で、重複と行の名前を除く。
+2. **共通の操作。** `common(id)` で使う操作を選ぶ。番号と既定のキー（順も含む）をそろえ、名前と場面は変えてよい。別の言い方も足せる。番号の重複は `TableError::Duplicate`、共通のキーの違いは `TableError::Common`。
 
  | 番号 | 名前 | 既定のキー |
  |---|---|---|
@@ -29,23 +29,34 @@
  | `redo` | やり直す | Mod+Y、Mod+Shift+Z |
  | `save` | 保存 | Mod+S |
  | `save-as` | 別名で保存 | Mod+Shift+S |
+ | `new` | 新しい作品（新規、作る） | Mod+N |
  | `open` | 開く | Mod+O |
  | `find` | 検索 | Mod+F |
  | `commands` | 操作を検索 | Mod+K |
  | `cut` `copy` `paste` | 切り取り、コピー、貼り付け | Mod+X、Mod+C、Mod+V |
  | `duplicate` | 複製 | Mod+D |
- | `delete` | 削除 | Delete |
+ | `delete` | 削除 | Delete、Backspace |
  | `select-all` | すべて選択 | Mod+A |
  | `play` | 再生・一時停止 | Space |
  | `fit` | 全体を表示 | Shift+1 |
  | `fit-selection` | 選択範囲を表示 | Shift+2 |
 
- キーは各ツールの今の既定と同じ物を選んだ。ツールの既定を変えない。ツールがその操作を持たない時、そのキーはツールが別の用途に使ってよい(盤面のツールのSpaceなど)。
+ツールがその操作を持たない時、そのキーはツールが別の用途に使ってよい(盤面のツールのSpaceなど)。
 3. **キーの書き方。** `Mod+Alt+Shift+` の順の後に一つ。`Mod` はWindowsとLinuxのCtrl、MacのCommand。文字は大文字のA〜Z、数字、`F1`〜`F24`、`Space` `Enter` `Tab` `Escape` `Delete` `Backspace` `Insert` `Home` `End` `PageUp` `PageDown` `Up` `Down` `Left` `Right`、記号は `key` の印字の一文字で、Shiftを書かない(`?`、`Mod++`。 `Shift+/` は読まない)。英字、数字、名前のあるキーにはShiftを書く。大文字小文字と順の違いは、読む時にそろえる。
  - 画面から受け取る時の決まりを、関数と試験にする。`{key, code, ctrl, meta, alt, shift, composing}` を渡すと書き方を返す。英字は `key` の英字一文字を使い、違う時とMacのOption付きは `code` の `KeyX` を使う。数字は `DigitN`、テンキーは `key` が数字の時だけ。変換中、修飾キーだけ、MacのCtrl、ほかのOSのMetaは渡さない。変換中でなければ229でもMod付きは渡す。
  - WindowsとLinuxでCtrlとAltが付き、`key` が一文字で、ASCIIの英字でも位置と同じ数字でもない時は渡さない(AltGr)。`Process` などなら位置を使う。
- - 見せる時の書き方は別の関数。Windowsは `Ctrl+Shift+Z`、Macは `⇧⌘Z`。
-4. **文を打っている間。** `typing` は、本当に文字を打つ欄にいる時だけ真にする。選択欄、ボタン、チェック、一覧にいる時は偽で、Deleteなどはそのまま効く。文字の欄にいる時は、`Mod` か `Alt` が付いた物と `F1`〜`F24` だけを渡す。MacではAltだけが付いた文字も欄に任せる(Mod付きとF1〜F24だけを渡す)。読み取り専用の欄は偽。文字の欄が自分で使う `Mod+A` `C` `V` `X` `Z` `Y` `Mod+Shift+Z` は、欄に任せるかをツールが選べる(既定は任せる)。
+ - 見せる時の書き方は別の関数。Windowsは `Ctrl+Shift+Z`、Macは `⇧⌘Z`。Macの `Backspace` は `⌫`、`Delete` は `⌦`。
+4. **キーを受ける場所。** JavaScript の `focus(element)` は下表の小文字の値を返す。
+
+ | Rust / JS | 場所 | 操作に渡すキー |
+ |---|---|---|
+ | Open / open | 通常の画面、読み取り専用や無効の文字欄 | Esc、Delete、Backspace を含むすべて |
+ | Control / control | ボタンと選択欄（中の要素も）、チェックなど文字を打たない input | Backspace と Shift+Backspace だけを除く。Esc、Delete は効く |
+ | Text / text | 編集できる文字欄、contenteditable とその中の要素 | Mod 付き、Mac 以外の Alt 付き、F1〜F24。F6、Shift+F6 は効く。Shift+F10 は右クリックの一覧のため欄に任せ、Esc、Delete、Backspace も欄に任せる |
+
+ ボード以外で Backspace を効かせるかは、場面とその時のキーを見てツールが決める。
+
+ 文字の欄が自分で使う `Mod+A` `C` `V` `X` `Z` `Y` `Mod+Shift+Z` は、欄に任せるかをツールが選べる(既定は任せる)。
 5. **変えたキーの置き場所。** 利用者ごとの設定の場所の `Theo/keys.json` 一つを、全部のツールが読む。Windowsは `%APPDATA%`、Macは `~/Library/Application Support`、Linuxは `$XDG_CONFIG_HOME`(なければ `~/.config`)。試験では別の場所を渡し、本物の場所には触れない。
 
  ```json
@@ -71,15 +82,25 @@
 ```rust
 let mut keys = Keys::open(place, "ink", table)?;   // 表の誤りはここで分かる
 keys.all();                                // 番号、名前、別の言い方、今のキー、取られた相手
-keys.find(&chord, &scopes, typing);        // 手前から順の場面。Option<番号>
+keys.find(&chord, &scopes, focus);        // 手前から順の場面。Option<番号>
 keys.assign(id, vec![chord.clone()], Replace::Ask)?; // 重なれば書かずに Taken { key, by }
 keys.assign(id, vec![chord], Replace::Take)?;
 keys.reset(id)?; keys.reset_all()?; keys.refresh();
 ```
 
+`focus` は `Focus::Open`、`Focus::Control`、`Focus::Text` のいずれか。JavaScript は `find(all, key, scopes, focus(event.target), platform)` で探す。`all()` が届く前も `label(key, platform)` で既定のキーを表示できる。
+
 `place()` はTheoフォルダの場所だけを返す。`open_for` ではOSも指定できる。`delegate_editing(false)` で欄への委譲を切る。JavaScriptでは `find` の第6引数に偽を渡す。
 
 `all()` は番号、名前、別の言い方、場面、今のキーと表示、取られたキーと相手、本人が変えたかをそのままJSONにでき、画面がHTMLのツールは、開いた時に一度受け取ってキーの判定を画面の側でする。判定の決まりが二つにならないよう、同じ材料の表(`tests/keys-cases.json`)を、RustとJavaScriptの両方の試験で使う。JavaScriptの側の小さな判定(`keys.js`、部品への依存なし)も、この部品と一緒に置く。
+
+## ツールを移す時の違い
+
+| ツール | 今の表と移す時の注意 |
+|---|---|
+| Theorenone | `saveAs` → `save-as`、`del` → `delete`。名前は「取り消し」「やり直し」「曲を保存」「音符を削除」「コマンド検索」に上書きできる。やり直す Ctrl+Shift+Z、Ctrl+C、Ctrl+X、Ctrl+V、Ctrl+A、Ctrl+D、複数の音符の Delete は表の外に直書き。`new` は見つからず、Backspace は未使用。 |
+| Theorenderer | 保存、元に戻す、やり直す、操作を検索のキーは判定と一覧に別々に書いてある。Delete、Ctrl+D、Ctrl+C、Ctrl+V は各画面に直書き。「新しい作品」「全体を表示」は一覧ではキーなし。計算画面では F と Home で全体を表示。N 単独は比較画面で使う。Backspace は未使用。 |
+| Theopuzzle | `delete` 以外の既定のキー、番号、名前は共通と同じ。文の中で Shift+F6 が新しく効く。 |
 
 ## 入れないもの
 
