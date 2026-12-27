@@ -318,6 +318,8 @@ impl<'a> Session<'a> {
             let k = v[if exec { "type" } else { "method" }]
                 .as_str()
                 .unwrap_or_default();
+            #[cfg(test)]
+            eprintln!("{k:?} {} {:?}", v["id"], w.start.elapsed());
             let kind = &p["item"]["type"];
             let web = web_search(self.server.research, exec, k, kind);
             if k.starts_with("hook/")

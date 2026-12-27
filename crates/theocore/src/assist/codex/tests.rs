@@ -342,6 +342,30 @@ fn only_explicitly_disabled_servers_with_empty_catalogs_pass() {
 
 #[test]
 fn research_isolation_only_reports_protocol_names() {
+    isolation_cases();
+}
+/// まれな待ちを探す。落ちた時は、終わった段階と時間が記録に出る。
+#[test]
+#[ignore = "時間がかかるため手動で実行"]
+fn research_isolation_repeats() {
+    for i in 1..=20 {
+        let start = Instant::now();
+        isolation_cases();
+        eprintln!("{i}回目 {:?}", start.elapsed());
+    }
+}
+#[test]
+#[ignore = "接続一回の時間を測る"]
+fn connection_time() {
+    CASE.set("replies");
+    let c = Codex::new(settings());
+    for i in 1..=10 {
+        let start = Instant::now();
+        assert_eq!(c.check(&|| false), Ok(()));
+        eprintln!("接続{i} {:?}", start.elapsed());
+    }
+}
+fn isolation_cases() {
     for (case, method, item) in [
         ("mcp", "mcpServerStatus/list", None),
         ("cursor", "mcpServerStatus/list", None),

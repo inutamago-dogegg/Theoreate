@@ -31,4 +31,5 @@ feature `assist`。`assist::Codex` が `Provider` を実装する。
 - 依頼ごとに道具の無効化を確認する。送信前に app-server の互換性が足りない時だけ、一度だけ exec を試す。exec は利用者の設定を読まず、返事はまとまって届く。成功した app-server は作業フォルダごと一つだけ待機し、同じ設定・調査条件で再利用する。同時の依頼は別々に動く。`shutdown()` で待機分を片付ける。
 - `Once` は会話を残さない。`New` は `Conversation` で番号を受け取り、`Resume(id)` に UUID を渡して続ける。
 - 実行場所・版・認証は Missing、Outdated、Login。上限は Limit(戻る Unix 秒が不明なら None)。通信・時間切れ・途中終了は Offline、Timeout、Interrupted。設定・作業場所・返事の形は Settings、Storage、InvalidReply。Isolation の直前に Blocked を一度だけ送り、記録には残さない。sent は送信後に気づいたかを表す。
-- 今回はビルド、偽の実行ファイル、実機の通信と設定ファイルの照合を未実施。Unix で別のプロセスグループへ離れた子は監視の対象外。
+- Windows では、子を生まれた時からジョブに入れ、標準入出力だけを渡す。親がどの時点で落ちても子は残らない。Unix で別のプロセスグループへ離れた子は監視の対象外。
+- 試験は偽の Codex で行う。本物の Codex での確かめ(`tests/assist_real.rs`)は手動で、まだ行っていない。

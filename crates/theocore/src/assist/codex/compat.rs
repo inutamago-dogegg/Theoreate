@@ -66,7 +66,10 @@ fn run(bin: &Path, cwd: &Path, args: &[&str], w: &Wait) -> Result<String> {
         start: Instant::now(),
         limit: Duration::from_secs(30),
     };
-    probe(bin, cwd, args, &own).map_err(|e| match (e, w.tick()) {
+    let result = probe(bin, cwd, args, &own);
+    #[cfg(test)]
+    eprintln!("{:?} {:?}", args.last(), own.start.elapsed());
+    result.map_err(|e| match (e, w.tick()) {
         (_, Err(e)) => e,
         (Failure::Timeout, _) => Failure::Interrupted,
         (e, _) => e,
