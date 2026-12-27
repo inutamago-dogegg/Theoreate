@@ -25,10 +25,10 @@ fn setup() -> (Folder, Store, History) {
 fn rows(h: &History) -> Vec<Entry> {
     h.reader().unwrap().list()
 }
-/// 戻しても今のまま残る視点を除いた原文。視点の初めの形と比べるため、前の形へそろえる。
-fn seen_as(s: &Store) -> Files {
-    let mut raw = s.raw().clone();
-    raw.insert(view(), data(false)[&view()].clone());
+/// 視点は時点に入らず、戻しても今のまま残る。比べる時は両方から除く。
+fn body(raw: &Files) -> Files {
+    let mut raw = raw.clone();
+    raw.remove(&view());
     raw
 }
 fn view() -> String {
@@ -167,7 +167,8 @@ fn refused_replacement_keeps_everything() {
         drop((s, h));
 
         let mut s = open(&dir).unwrap();
-        assert!([data(false), data(true)].contains(s.raw()), "{name}");
+        let either = [body(&data(false)), body(&data(true))];
+        assert!(either.contains(&body(s.raw())), "{name}");
         let (h, choice) = s.history(Options::default());
         assert_eq!(choice, Choice::Recorded, "{name}");
         assert!(s.take_warning().is_none(), "{name}");
@@ -180,13 +181,10 @@ fn refused_replacement_keeps_everything() {
             e.point.unwrap();
             r.read(&e.id, None).unwrap();
         }
-        // 視点は時点に入らない。
-        let mut now = s.raw().clone();
-        now.remove(&view());
-        assert_eq!(r.read(&last, None).unwrap(), now, "{name}");
+        assert_eq!(r.read(&last, None).unwrap(), body(s.raw()), "{name}");
         let seen = s.stamp();
         h.restore(&mut s, &seen, &first).unwrap();
-        assert_eq!(seen_as(&s), data(false), "{name}");
+        assert_eq!(body(s.raw()), body(&data(false)), "{name}");
     }
 }
 
@@ -216,7 +214,7 @@ fn a_stop_between_the_two_names_keeps_the_history() {
         assert_eq!(rows(&h).last().unwrap().label.as_deref(), Some("次"));
         let seen = s.stamp();
         h.restore(&mut s, &seen, &first).unwrap();
-        assert_eq!(seen_as(&s), data(false));
+        assert_eq!(body(s.raw()), body(&data(false)));
     }
 }
 
@@ -241,7 +239,7 @@ fn refused_names_are_put_aside() {
     let branch = h.branch();
     drop((s, h));
     let mut s = open(&dir).unwrap();
-    assert_eq!(seen_as(&s), data(false));
+    assert_eq!(body(s.raw()), body(&data(false)));
     let (h, choice) = s.history(Options::default());
     assert_eq!((choice, h.branch()), (Choice::Recorded, branch));
     assert!(s.take_warning().is_none());
