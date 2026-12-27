@@ -1,6 +1,6 @@
-# AIとのつなぎの約束(起動より外側)
+# AIとのつなぎの約束(起動と受け渡し)
 
-feature `assist`。起動して道具を外す所は、Theopuzzle 0.4.0 がmainに入ってから `Provider` としてはめ込む。
+feature `assist`。`assist::Codex` が `Provider` を実装する。
 
 ## 受け渡し
 
@@ -24,3 +24,11 @@ feature `assist`。起動して道具を外す所は、Theopuzzle 0.4.0 がmain�
 - いつも新しいファイルを作る。書けなければ `NotKept` を一度だけ知らせ、返事は最後まで届ける。
 - 途中で切れた最後の行は捨てる。途中の行が壊れていたら、その前までを返して `damaged` を付ける。
 - 途中の文字は、電源が切れると最後の数秒が残らないことがある。電源が切れた時は試していない。
+
+## Codex の起動
+
+- `Settings::new(client, directory)` に英数字・ハイフン・下線の名前と既存の絶対パスを渡す。指示と期限は通常、調査の順。既定は180秒、1200秒。モデルと強さは任意。`Arc::new(Codex::new(settings))` を共有する。`check(&cancelled)` は同期処理なので画面の外で呼ぶ。作品は送らず、対応する版ではログインも調べる。
+- 依頼ごとに道具の無効化を確認する。送信前に app-server の互換性が足りない時だけ、一度だけ exec を試す。exec は利用者の設定を読まず、返事はまとまって届く。成功した app-server は作業フォルダごと一つだけ待機し、同じ設定・調査条件で再利用する。同時の依頼は別々に動く。`shutdown()` で待機分を片付ける。
+- `Once` は会話を残さない。`New` は `Conversation` で番号を受け取り、`Resume(id)` に UUID を渡して続ける。
+- 実行場所・版・認証は Missing、Outdated、Login。上限は Limit(戻る Unix 秒が不明なら None)。通信・時間切れ・途中終了は Offline、Timeout、Interrupted。設定・作業場所・返事の形は Settings、Storage、InvalidReply。Isolation の直前に Blocked を一度だけ送り、記録には残さない。sent は送信後に気づいたかを表す。
+- 今回はビルド、偽の実行ファイル、実機の通信と設定ファイルの照合を未実施。Unix で別のプロセスグループへ離れた子は監視の対象外。
