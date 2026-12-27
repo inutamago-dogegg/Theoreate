@@ -1,6 +1,14 @@
 use super::*;
 use crate::history::{Addition, BranchError, Choice, History, Options, Reason, Restored, Target};
+/// 閉じる時に、ほかの窓の保存を待つ長さ。
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 impl Store {
+    /// 時点を残す前に、手元と違うディスクの形を検査する。false なら手元の原文を残す。
+    /// 作品が使っていないファイルは、ここで外せる。
+    pub fn check_record(&mut self, valid: impl Fn(&mut Files) -> bool + Send + Sync + 'static) {
+        self.record_check = Some(Box::new(valid));
+    }
+
     /// 履歴を接続する。記録の失敗は take_warning に残す。
     pub fn history(&mut self, options: Options) -> (History, Choice) {
         if let Some(previous) = self.history.take() {
@@ -31,7 +39,9 @@ impl Store {
             self.warn(e)
         }
         let auto = h.clone();
-        self.on_commit(move |raw| auto.auto(raw).map(|_| ()));
+        self.hook = Some(Box::new(move |store, raw| {
+            auto.auto_with(raw, || store.record_files(raw)).map(|_| ())
+        }));
         self.history = Some(h.clone());
         (h, choice)
     }
@@ -44,31 +54,43 @@ impl History {
         Ok(())
     }
 
-    /// 閉じる直前の形を残す。
-    /// 接続先が違う場合や記録できない場合は Err。
+    fn save_store(&self, s: &Store, reason: Reason, name: Option<String>) -> Result<String> {
+        self.check(s)?;
+        self.capture(s.raw(), reason, name, false, || s.record_files(s.raw()))
+    }
+
+    /// 閉じる直前の形を残す。別の窓の変更が `check_record` に通れば、控えもその形に合わせる。
+    /// 接続先が違う場合や、記録か控えを書けない場合は Err。
     pub fn close(&self, s: &Store) -> Result<()> {
         self.check(s)?;
-        self.save(s.raw(), Reason::Auto, None).map(|_| ())
+        let lock = self.lock_within(CLOSE_WAIT)?;
+        let mut backup = Ok(());
+        self.capture_locked(lock, s.raw(), Reason::Auto, None, false, || {
+            let files = s.record_files(s.raw())?;
+            // 確かめていない形で、使える控えを上書きしない。
+            if s.record_check.is_some() {
+                backup = s.replace_backup(&files);
+            }
+            Some(files)
+        })?;
+        backup
     }
     /// 今の形に名前を付ける。
     /// 接続先が違う場合や時点と名前を記録できない場合は Err。
     pub fn named(&self, s: &Store, name: String) -> Result<String> {
-        self.check(s)?;
-        self.save(s.raw(), Reason::Named, Some(name))
+        self.save_store(s, Reason::Named, Some(name))
     }
 
     /// 本人が自分で保存したことを残す。直前もそうなら、同じ中身では増やさない。
     /// 接続先が違う場合や記録できない場合は Err。
     pub fn saved(&self, s: &Store) -> Result<String> {
-        self.check(s)?;
-        self.save(s.raw(), Reason::Saved, None)
+        self.save_store(s, Reason::Saved, None)
     }
 
     /// AI による変更の直前を残す。
     /// 接続先が違う場合や記録できない場合は Err。
     pub fn before_ai(&self, s: &Store) -> Result<String> {
-        self.check(s)?;
-        self.save(s.raw(), Reason::BeforeAi, None)
+        self.save_store(s, Reason::BeforeAi, None)
     }
 
     /// 見ていた印を確かめ、原文と案をまとめて戻す。

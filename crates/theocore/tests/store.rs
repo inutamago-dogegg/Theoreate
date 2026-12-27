@@ -3,6 +3,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 use theocore::store::*;
 mod store_support;
@@ -65,6 +67,33 @@ fn reject() {
     assert!(matches!(open(&p), Err(Error::Corrupt(_))));
     assert_eq!(fs::read_to_string(tmp).unwrap(), "keep");
 }
+#[test]
+fn restore_can_keep_a_new_card_and_checks_added_names() {
+    let p = Folder::new();
+    let mut s = Store::create(&p, L, data(false)).unwrap();
+    s.save(data(true)).unwrap();
+    assert!(matches!(
+        Store::restore(&p, L, |prev, _| {
+            prev.insert("cards/../bad".into(), "bad".into());
+            Ok(vec![])
+        }),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(open(&p).unwrap().raw(), &data(true));
+    Store::restore(&p, L, |prev, _| {
+        prev.insert(
+            "cards/3".into(),
+            fs::read_to_string(p.join("cards/3")).unwrap(),
+        );
+        prev.insert("graph.json".into(), "1,2,3".into());
+        Ok(data(true).into_keys().collect())
+    })
+    .unwrap();
+    let restored = open(&p).unwrap();
+    assert_eq!(restored.raw()["cards/3"], "後");
+    assert_eq!(restored.raw()["cards/2"], "前");
+}
+
 #[test]
 fn recovery() {
     let p = Folder::new();
@@ -468,6 +497,211 @@ fn latest(w: &Writer, n: usize) -> Receipt {
     w.save_latest(move || Ok(version(n))).unwrap()
 }
 
+fn hold_lock(p: &std::path::Path) -> fs::File {
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(p.join(L.workspace).join("lock"))
+        .unwrap();
+    file.lock().unwrap();
+    file
+}
+
+fn waiting(w: &Writer) -> Receipt {
+    let (tx, rx) = mpsc::channel();
+    let r = w
+        .save_latest(move || {
+            tx.send(()).unwrap();
+            Ok(version(1))
+        })
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::sleep(Duration::from_millis(350));
+    assert_eq!(r.poll().unwrap(), None);
+    r
+}
+
+#[test]
+fn latest_waits_for_short_locks() {
+    for seconds in [1, 3] {
+        let p = Folder::new();
+        let w = Writer::start(Store::create(&p, L, data(false)).unwrap()).unwrap();
+        let lock = hold_lock(&p);
+        let r = latest(&w, 1);
+        thread::sleep(Duration::from_secs(seconds));
+        assert_eq!(r.poll().unwrap(), None);
+        drop(lock);
+        r.wait().unwrap();
+        w.close().unwrap();
+        assert_eq!(open(&p).unwrap().raw(), &version(1));
+    }
+}
+
+#[test]
+fn latest_times_out_together_and_restarts() {
+    let p = Folder::new();
+    let w = Writer::start(Store::create(&p, L, data(false)).unwrap()).unwrap();
+    let lock = hold_lock(&p);
+    let start = Instant::now();
+    let first = waiting(&w);
+    thread::sleep(Duration::from_secs(3));
+    let last = latest(&w, 2);
+    for r in [first, last] {
+        assert!(
+            matches!(r.wait(), Err(Error::Busy(_, e)) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert!((Duration::from_secs(9)..Duration::from_secs(20)).contains(&start.elapsed()));
+    }
+    thread::sleep(Duration::from_secs(12).saturating_sub(start.elapsed()));
+    drop(lock);
+    assert_eq!(open(&p).unwrap().raw(), &data(false));
+    latest(&w, 3).wait().unwrap();
+    w.close().unwrap();
+    assert_eq!(open(&p).unwrap().raw(), &version(3));
+}
+
+#[test]
+fn latest_merges_during_lock_wait() {
+    let p = Folder::new();
+    let w = Writer::start(Store::create(&p, L, data(false)).unwrap()).unwrap();
+    let lock = hold_lock(&p);
+    let receipts = [waiting(&w), latest(&w, 2), latest(&w, 3), latest(&w, 4)];
+    let (tx, rx) = mpsc::channel();
+    let bad = w
+        .save_latest(move || {
+            tx.send(()).unwrap();
+            Err(Error::Invalid("5".into()))
+        })
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    for r in &receipts {
+        assert_eq!(r.poll().unwrap(), None);
+    }
+    assert_eq!(bad.poll().unwrap(), None);
+    drop(lock);
+    w.close().unwrap();
+    for r in receipts {
+        r.wait().unwrap();
+    }
+    assert!(matches!(bad.wait(), Err(Error::Invalid(n)) if n == "5"));
+    assert_eq!(Store::previous(&p, L).unwrap(), data(false));
+    assert_eq!(open(&p).unwrap().raw(), &version(4));
+}
+
+#[test]
+fn latest_preserves_submit_during_lock_wait() {
+    let p = Folder::new();
+    let w = Writer::start(Store::create(&p, L, data(false)).unwrap()).unwrap();
+    let lock = hold_lock(&p);
+    let first = waiting(&w);
+    let second = latest(&w, 2);
+    let read = w.submit(|s| Ok(s.raw().clone())).unwrap();
+    let last = latest(&w, 3);
+    thread::sleep(Duration::from_millis(550));
+    assert_eq!(read.poll().unwrap(), None);
+    drop(lock);
+    w.close().unwrap();
+    for r in [first, second, last] {
+        r.wait().unwrap();
+    }
+    assert_eq!(read.wait().unwrap(), version(2));
+    assert_eq!(Store::previous(&p, L).unwrap(), version(2));
+    assert_eq!(open(&p).unwrap().raw(), &version(3));
+}
+
+#[test]
+fn latest_rechecks_cards_after_lock_wait() {
+    for card in ["cards/1", "cards/2"] {
+        let p = Folder::new();
+        let w = Writer::start(Store::create(&p, L, data(false)).unwrap()).unwrap();
+        let lock = hold_lock(&p);
+        let mut next = data(false);
+        next.insert("cards/1".into(), "手元".into());
+        let r = w.save_latest(move || Ok(next)).unwrap();
+        thread::sleep(Duration::from_millis(550));
+        assert_eq!(r.poll().unwrap(), None);
+        fs::write(p.join(card), "外").unwrap();
+        let start = Instant::now();
+        drop(lock);
+        if card == "cards/1" {
+            assert!(matches!(r.wait(), Err(Error::Changed(n)) if n == card));
+            assert!(start.elapsed() < Duration::from_secs(3));
+        } else {
+            r.wait().unwrap();
+            assert_eq!(fs::read_to_string(p.join("cards/1")).unwrap(), "手元");
+        }
+        w.close().unwrap();
+        assert_eq!(fs::read_to_string(p.join(card)).unwrap(), "外");
+    }
+}
+
+#[test]
+fn latest_does_not_retry_unwritable_lock_path() {
+    let p = Folder::new();
+    let w = Writer::start(Store::create(&p, L, data(false)).unwrap()).unwrap();
+    let path = p.join(L.workspace).join("lock");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(path).unwrap();
+    let start = Instant::now();
+    let e = latest(&w, 1).wait().unwrap_err();
+    assert!(!matches!(e, Error::Busy(..) | Error::Stopped));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    w.close().unwrap();
+}
+
+#[test]
+fn close_waits_for_locked_latest() {
+    let p = Folder::new();
+    let w = Writer::start(Store::create(&p, L, data(false)).unwrap()).unwrap();
+    let lock = hold_lock(&p);
+    let r = latest(&w, 1);
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(1));
+        drop(lock);
+    });
+    w.close().unwrap();
+    assert_eq!(r.poll().unwrap(), Some(()));
+    release.join().unwrap();
+    assert_eq!(open(&p).unwrap().raw(), &version(1));
+}
+
+#[test]
+fn latest_survives_lock_owner_exit() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "THEO_STORE_LOCK_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let _lock = hold_lock(std::path::Path::new(&path));
+        println!("LOCKED");
+        io::stdout().flush().unwrap();
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let p = Folder::new();
+    let w = Writer::start(Store::create(&p, L, data(false)).unwrap()).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "latest_survives_lock_owner_exit", "--nocapture"])
+        .env(CHILD, &*p)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(std::result::Result::ok)
+        .any(|line| line.contains("LOCKED"));
+    let r = latest(&w, 1);
+    thread::sleep(Duration::from_millis(550));
+    let before = r.poll();
+    if ready {
+        child.kill().unwrap();
+    }
+    assert!(!child.wait().unwrap().success() && ready);
+    assert_eq!(before.unwrap(), None);
+    r.wait().unwrap();
+    w.close().unwrap();
+    assert_eq!(open(&p).unwrap().raw(), &version(1));
+}
+
 #[cfg(feature = "fault")]
 #[test]
 fn latest_waits_for_one_commit() {
@@ -568,10 +802,12 @@ fn latest_shares_changed_and_can_retry() {
         w.save_latest(|| panic!("再試行しない")).unwrap(),
         latest(&w, 2),
     ];
+    let start = Instant::now();
     go.send(()).unwrap();
     for r in receipts {
         assert!(matches!(r.wait(), Err(Error::Changed(n)) if n == L.head));
     }
+    assert!(start.elapsed() < Duration::from_secs(3));
     assert_eq!(fs::read_to_string(p.join(L.head)).unwrap(), "外");
     fs::write(p.join(L.head), &data(false)[L.head]).unwrap();
     latest(&w, 3).wait().unwrap();
