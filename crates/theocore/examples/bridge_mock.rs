@@ -8,16 +8,17 @@ use std::{
     time::Duration,
 };
 use theocore::bridge::*;
+use theocore::state::{Confirmation, RequestStatus, State};
 
 #[derive(Serialize, Deserialize)]
-struct State {
+struct Work {
     revision: u64,
     data: Value,
-    journal: Journal,
+    record: String,
 }
 struct Mock<const GRID: bool, const LIVE: bool = false> {
     dir: PathBuf,
-    state: State,
+    state: Work,
 }
 fn failed(_: impl std::fmt::Display) -> Error {
     Error::Tool {
@@ -67,14 +68,14 @@ impl<const GRID: bool, const LIVE: bool> Tool for Mock<GRID, LIVE> {
     fn open(dir: &Path) -> Result<Self> {
         let state = match fs::read(dir.join("bridge-mock.json")) {
             Ok(data) => serde_json::from_slice(&data).map_err(failed)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Work {
                 revision: 0,
                 data: if GRID {
                     json!([[0, 0], [0, 0]])
                 } else {
                     json!({"text":""})
                 },
-                journal: Journal::default(),
+                record: State::new_record().text(),
             },
             Err(e) => return Err(failed(e)),
         };
@@ -93,8 +94,16 @@ impl<const GRID: bool, const LIVE: bool> Tool for Mock<GRID, LIVE> {
             Mode::Auto
         })
     }
-    fn journal(&self) -> &Journal {
-        &self.state.journal
+    fn status(&mut self, id: &str, time: Option<u64>) -> Result<RequestStatus> {
+        Ok(State::request_status(
+            State::parse(&self.state.record).map(Some),
+            |_| false,
+            id,
+            time,
+        )?)
+    }
+    fn previous(&mut self, id: &str, body: &str) -> Result<Option<Confirmation>> {
+        Ok(State::parse(&self.state.record)?.previous(id, body)?)
     }
     fn read(&self, _: &Call) -> Result<Value> {
         if flag("--long-read") {
@@ -111,7 +120,7 @@ impl<const GRID: bool, const LIVE: bool> Tool for Mock<GRID, LIVE> {
         if current != base {
             return Err(Error::Stale {
                 current,
-                changed: vec![if GRID { "cell" } else { "text" }.into()],
+                changed: Some(vec![if GRID { "cell" } else { "text" }.into()]),
             });
         }
         Ok(())
@@ -142,7 +151,7 @@ impl<const GRID: bool, const LIVE: bool> Tool for Mock<GRID, LIVE> {
             json!({"before":self.state.data,"after":d,"mode":m,"base":(self.state.revision+u64::from(m!=Mode::Diff)).to_string()}),
         )
     }
-    fn commit(&mut self, d: Value, m: Mode, journal: Journal) -> Result<()> {
+    fn commit(&mut self, d: Value, m: Mode, record: Record) -> Result<Confirmation> {
         if flag("--slow") {
             std::thread::sleep(Duration::from_millis(600))
         }
@@ -150,14 +159,22 @@ impl<const GRID: bool, const LIVE: bool> Tool for Mock<GRID, LIVE> {
         while self.dir.join("hold").exists() {
             std::thread::sleep(Duration::from_millis(5))
         }
-        let next = State {
-            revision: self.state.revision + u64::from(m != Mode::Diff),
+        let revision = self.state.revision + u64::from(m != Mode::Diff);
+        let (state, reply) = State::parse(&self.state.record)?.confirm(
+            &record.id,
+            &record.body,
+            record.time,
+            revision.to_string(),
+            record.result,
+        )?;
+        let next = Work {
+            revision,
             data: if m == Mode::Diff {
                 self.state.data.clone()
             } else {
                 d
             },
-            journal,
+            record: state.text(),
         };
         let tmp = self.dir.join(format!("bridge-{}.tmp", std::process::id()));
         let file = fs::File::create_new(&tmp).map_err(failed)?;
@@ -172,7 +189,7 @@ impl<const GRID: bool, const LIVE: bool> Tool for Mock<GRID, LIVE> {
             std::process::exit(82)
         }
         self.state = next;
-        Ok(())
+        Ok(reply)
     }
 }
 fn run<T: Tool>() -> Result<()> {
@@ -202,13 +219,20 @@ fn run<T: Tool>() -> Result<()> {
     {
         let path = Path::new(dir);
         let (tx, rx) = std::sync::mpsc::channel();
+        let signal = flag("--paused").then(|| path.join("queued"));
         let owner = Owner::acquire_with_wake(path, Duration::from_secs(5), move || {
+            if let Some(p) = &signal {
+                let _ = fs::write(p, []);
+            }
             let _ = tx.send(());
         })?;
         let mut tool = T::open(path)?;
         println!("ready");
         if flag("--paused") {
-            std::thread::sleep(Duration::from_secs(6));
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(6) && !path.join("resume").exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         while rx.recv_timeout(Duration::from_secs(60)).is_ok() {
             owner.poll(&mut tool, Duration::ZERO);

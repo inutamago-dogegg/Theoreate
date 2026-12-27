@@ -162,6 +162,17 @@ impl Store {
         }
     }
 
+    /// 作品をロックして復旧し、同じ依頼の確定結果を返す。
+    pub fn previous_request(&mut self, id: &str, body: &str) -> Result<Option<Confirmation>> {
+        self.run(|s| {
+            let _lock = s.resume()?;
+            match s.read_state()? {
+                Some(state) => state.previous(id, body),
+                None => Ok(None),
+            }
+        })
+    }
+
     /// 復旧を済ませて番号を調べる。時刻は Unix ミリ秒。
     pub fn request_status(&mut self, id: &str, time: Option<u64>) -> Result<RequestStatus> {
         self.run(|s| {

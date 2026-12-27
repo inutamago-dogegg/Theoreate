@@ -25,12 +25,7 @@ fn key(path: &Path) -> Result<String> {
     digest.update(os::user()?.as_bytes());
     digest.update([0]);
     digest.update(path.as_os_str().as_encoded_bytes());
-    use std::fmt::Write as _;
-    let mut hex = String::with_capacity(64);
-    for b in digest.finalize() {
-        write!(hex, "{b:02x}").unwrap()
-    }
-    Ok(hex)
+    Ok(crate::state::hex(digest.finalize()))
 }
 fn canonical(path: &Path) -> Result<PathBuf> {
     let p = path.canonicalize().map_err(|e| {
@@ -81,7 +76,32 @@ fn receive<V: serde::de::DeserializeOwned>(s: &mut os::Stream, wait: Duration) -
     transfer(s, &mut data, end.min(Instant::now() + WAIT), false)?;
     serde_json::from_slice(&data).map_err(|_| Error::invalid("json"))
 }
-type Active = Arc<Mutex<Option<String>>>;
+#[derive(Default)]
+struct Activity {
+    running: Option<String>,
+    waiting: Vec<(String, Instant)>,
+}
+impl Activity {
+    fn status(&self, r: &Request) -> Option<Value> {
+        let Request::Status { request, .. } = r else {
+            return None;
+        };
+        if self.running.as_ref() == Some(request) {
+            return Some(json!({"status":"running"}));
+        }
+        let now = Instant::now();
+        self.waiting
+            .iter()
+            .any(|(id, end)| id == request && now < *end)
+            .then(|| json!({"status":"waiting"}))
+    }
+    fn remove(&mut self, id: &str, end: Instant) {
+        if let Some(i) = self.waiting.iter().position(|(k, t)| k == id && *t == end) {
+            self.waiting.swap_remove(i);
+        }
+    }
+}
+type Active = Arc<Mutex<Activity>>;
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 fn timeout<T: Tool>(r: &Request) -> Duration {
@@ -111,10 +131,9 @@ fn serve(
     wake: Wake,
 ) -> Result<Value> {
     let request = receive(s, WAIT)?;
-    if let Request::Status { request: id } = &request
-        && active.lock().unwrap().as_ref() == Some(id)
-    {
-        return Ok(json!({"status":"running"}));
+    let mut activity = active.lock().unwrap();
+    if let Some(status) = activity.status(&request) {
+        return Ok(status);
     }
     let expired = match &request {
         Request::Change { request, .. } => Error::Pending {
@@ -133,12 +152,19 @@ fn serve(
         until,
     })
     .map_err(|_| Error::Busy)?;
+    if let Error::Pending { request } = &expired {
+        activity.waiting.push((request.clone(), until));
+    }
+    drop(activity);
     wake();
     // 期限と開始が重なったら、送信権を先に取った側の判定を使う。
     let wait = match ready.recv_timeout(until.saturating_duration_since(Instant::now())) {
         Ok(wait) => wait?,
         Err(_) => {
             if start.lock().unwrap().take().is_some() {
+                if let Error::Pending { request } = &expired {
+                    active.lock().unwrap().remove(request, until);
+                }
                 return Err(Error::Timeout);
             }
             ready.recv().map_err(|_| Error::Timeout)??
@@ -226,11 +252,15 @@ impl Owner {
         })
     }
     fn run<T: Tool>(&self, tool: &mut T, r: &Request) -> Result<Value> {
-        if let Request::Change { request, .. } = r {
-            *self.active.lock().unwrap() = Some(request.clone())
-        }
         let result = execute(tool, r);
-        *self.active.lock().unwrap() = None;
+        let mut activity = self.active.lock().unwrap();
+        activity.running = None;
+        // 記録を読んでいる間に届いた変更も照会に含める。
+        if matches!(&result, Ok(v) if v["status"] == "not_applied" || v["status"] == "unknown")
+            && let Some(status) = activity.status(r)
+        {
+            return Ok(status);
+        }
         result
     }
     /// 呼び出したスレッドで待ち行列の先頭を一件処理する。
@@ -239,13 +269,18 @@ impl Owner {
             return false;
         };
         let wait = timeout::<T>(&job.request);
-        let started = job
-            .start
-            .lock()
-            .unwrap()
-            .take()
-            .is_some_and(|tx| Instant::now() < job.until && tx.send(Ok(wait)).is_ok());
-        if started {
+        let Some(tx) = job.start.lock().unwrap().take() else {
+            return true;
+        };
+        let mut activity = self.active.lock().unwrap();
+        if let Request::Change { request, .. } = &job.request {
+            activity.remove(request, job.until);
+        }
+        if Instant::now() < job.until && tx.send(Ok(wait)).is_ok() {
+            if let Request::Change { request, .. } = &job.request {
+                activity.running = Some(request.clone());
+            }
+            drop(activity);
             let _ = job.reply.send(self.run(tool, &job.request));
         }
         true
@@ -259,6 +294,9 @@ impl Drop for Owner {
                 match self.rx.recv_timeout(POLL) {
                     Ok(job) => {
                         if let Some(tx) = job.start.lock().unwrap().take() {
+                            if let Request::Change { request, .. } = &job.request {
+                                self.active.lock().unwrap().remove(request, job.until);
+                            }
                             let _ = tx.send(Err(Error::Busy));
                         }
                     }
@@ -317,6 +355,9 @@ pub fn route<T: Tool>(work: &Path, r: &Request) -> Result<Value> {
             Ok(owner) => {
                 let mut tool = T::open(&path)?;
                 // ほかの依頼は始めずに返す。引き受けると、自分の返事が相手の長い処理を待つ。
+                if let Request::Change { request, .. } = r {
+                    owner.active.lock().unwrap().running = Some(request.clone());
+                }
                 return owner.run(&mut tool, r);
             }
             Err(Error::Busy) if start.elapsed() < WAIT => thread::sleep(POLL),
@@ -328,6 +369,28 @@ pub fn route<T: Tool>(work: &Path, r: &Request) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn now() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    }
+    #[test]
+    fn duplicate_waiters() {
+        let r = Request::Status {
+            request: "x".into(),
+            time: None,
+        };
+        let end = Instant::now() + WAIT;
+        let mut a = Activity {
+            waiting: vec![("x".into(), end); 2],
+            running: None,
+        };
+        a.remove("x", end);
+        assert_eq!(a.status(&r).unwrap()["status"], "waiting");
+        a.remove("x", end);
+        assert!(a.status(&r).is_none());
+    }
     #[test]
     fn isolation() {
         let path =
@@ -373,6 +436,7 @@ mod tests {
         let name = key(&canonical(&path).unwrap()).unwrap();
         let request = Request::Status {
             request: "一".into(),
+            time: None,
         };
         // 受け取り済みで未開始、受け取りの途中、つながっただけ。
         for case in 0..3 {

@@ -1,16 +1,13 @@
 //! 作品ごとに一つの編集状態を使う外部操作。
 mod ipc;
 mod protocol;
+use crate::state::{Confirmation, RequestStatus};
 pub use ipc::{Owner, route};
 pub use protocol::cli;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
+use std::path::Path;
 /// 操作が作品を変えるか。
 #[derive(Clone, Copy, Serialize, PartialEq, Eq)]
 pub enum Kind {
@@ -53,11 +50,13 @@ pub enum Request {
     Change {
         base: String,
         request: String,
+        time: Option<u64>,
         mode: Option<Mode>,
         calls: Vec<Call>,
     },
     Status {
         request: String,
+        time: Option<u64>,
     },
 }
 /// 通信と操作の失敗。位置は一番から数える。
@@ -72,7 +71,7 @@ pub enum Error {
     },
     Stale {
         current: String,
-        changed: Vec<String>,
+        changed: Option<Vec<String>>,
     },
     Reused,
     Missing,
@@ -123,48 +122,50 @@ impl Error {
 }
 /// 成功した値または失敗の種類。
 pub type Result<T> = std::result::Result<T, Error>;
-/// 作品と同じ確定単位で保存する操作記録。Undo で巻き戻さない。
-#[derive(Default, Clone, Serialize, Deserialize)]
-pub struct Journal(Vec<Entry>);
-#[derive(Clone, Serialize, Deserialize)]
-struct Entry {
-    at: u64,
-    id: String,
-    hash: [u8; 32],
-    result: Value,
-}
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-impl Journal {
-    fn get(&self, id: &str) -> Option<&Entry> {
-        self.0
-            .iter()
-            .rev()
-            .find(|e| e.id == id && now().saturating_sub(e.at) < 30 * 86400)
+
+impl From<crate::shared::Error> for Error {
+    fn from(error: crate::shared::Error) -> Self {
+        use crate::shared::Error as E;
+        let (code, message) = match error {
+            E::RequestMismatch => return Self::Reused,
+            E::Busy(..) => return Self::Busy,
+            E::Missing(..) => return Self::Missing,
+            E::Stale { current, changed } => return Self::Stale { current, changed },
+            E::RequestTooLarge => ("too_large", "依頼の記録が大きすぎます"),
+            E::RequestExpired => ("expired", "依頼の期限が切れています"),
+            E::Changed(_) => ("changed", "保存先が変更されています"),
+            E::Invalid(_) => ("invalid", "保存内容が正しくありません"),
+            E::Unknown(_) => ("unknown", "保存先を特定できません"),
+            E::Link(_) => ("link", "リンクは使えません"),
+            E::Corrupt(_) => ("corrupt", "記録が壊れています"),
+            E::Newer(_) => ("newer", "新しい形式の記録です"),
+            E::Full(..) => ("full", "空き容量が足りません"),
+            E::Denied(..) => ("denied", "保存先にアクセスできません"),
+            E::Io(..) => ("io", "読み書きできません"),
+            E::Stopped => ("stopped", "保存が停止しました"),
+        };
+        Self::Tool {
+            code: code.into(),
+            message: message.into(),
+        }
     }
-    fn record(&self, id: &str, hash: [u8; 32], result: Value) -> Self {
-        let at = now();
-        let mut entries: Vec<_> = self
-            .0
-            .iter()
-            .rev()
-            .filter(|e| at.saturating_sub(e.at) < 30 * 86400)
-            .take(1023)
-            .cloned()
-            .collect();
-        entries.reverse();
-        entries.push(Entry {
-            at,
-            id: id.into(),
-            hash,
-            result,
-        });
-        Self(entries)
-    }
+}
+
+/// 記録に残す結果の上限。
+const RESULT: usize = 8 * 1024;
+
+/// 作品と同時に確定する依頼。結果は JSON の文字列。
+pub struct Record {
+    pub id: String,
+    pub body: String,
+    pub time: Option<u64>,
+    pub result: String,
+}
+
+fn answer(reply: Confirmation) -> Result<Value> {
+    let result: Value = serde_json::from_str(&reply.result)
+        .map_err(|_| Error::from(crate::shared::Error::Corrupt(String::new())))?;
+    Ok(json!({"stamp":reply.stamp,"result":result}))
 }
 /// 開いている作品。未保存版が読めない場合は失敗を返し、保存版に戻さない。
 /// 作業用の複製だけを編集し、確定時に番号と結果を作品と同じトランザクションで保存する。
@@ -180,8 +181,10 @@ pub trait Tool: Sized {
     fn open(work: &Path) -> Result<Self>;
     /// 現在の設定を読み、案件外への送信などを許さない場合は拒否する。
     fn policy(&self, request: &Request) -> Result<Mode>;
-    /// 確定済みの記録を返す。
-    fn journal(&self) -> &Journal;
+    /// 番号と依頼時刻から確定状況を調べる。
+    fn status(&mut self, id: &str, time: Option<u64>) -> Result<RequestStatus>;
+    /// 同じ依頼の結果を返す。番号だけが同じなら Reused。
+    fn previous(&mut self, id: &str, body: &str) -> Result<Option<Confirmation>>;
     /// 現在の編集状態を読む。
     fn read(&self, call: &Call) -> Result<Value>;
     /// 版を照合し、統合できない場合は Stale を返す。
@@ -195,7 +198,7 @@ pub trait Tool: Sized {
     /// 差分または確定時の結果を作る。未対応なら Unsupported。
     fn preview(&self, draft: &Self::Draft, mode: Mode) -> Result<Value>;
     /// 一度で取り消せる単位で確定する。Diff では記録だけを保存する。
-    fn commit(&mut self, draft: Self::Draft, mode: Mode, journal: Journal) -> Result<()>;
+    fn commit(&mut self, draft: Self::Draft, mode: Mode, record: Record) -> Result<Confirmation>;
     /// 外向けの文を必要に応じて差し替える。
     fn message(error: &Error) -> String {
         error.info().1.into()
@@ -217,11 +220,19 @@ fn number(id: &str) -> Result<()> {
 fn execute<T: Tool>(tool: &mut T, r: &Request) -> Result<Value> {
     let initial = tool.policy(r)?;
     let result = match r {
-        Request::Status { request } => {
+        Request::Status { request, time } => {
             number(request)?;
-            match tool.journal().get(request) {
-                Some(e) => json!({"status":"applied","result":e.result}),
-                None => json!({"status":"unknown"}),
+            let unknown = json!({"status":"unknown"});
+            match tool.status(request, *time) {
+                Ok(RequestStatus::Confirmed(reply)) => match answer(reply) {
+                    Ok(mut value) => {
+                        value["status"] = json!("applied");
+                        value
+                    }
+                    Err(_) => unknown,
+                },
+                Ok(RequestStatus::NotConfirmed) => json!({"status":"not_applied"}),
+                Ok(RequestStatus::Unknown) | Err(_) => unknown,
             }
         }
         Request::Read { call } => {
@@ -233,6 +244,7 @@ fn execute<T: Tool>(tool: &mut T, r: &Request) -> Result<Value> {
         Request::Change {
             base,
             request,
+            time,
             mode,
             calls,
         } => {
@@ -240,13 +252,11 @@ fn execute<T: Tool>(tool: &mut T, r: &Request) -> Result<Value> {
             if calls.is_empty() {
                 return Err(Error::invalid("calls"));
             }
-            let hash =
-                Sha256::digest(serde_json::to_vec(r).map_err(|_| Error::invalid("input"))?).into();
-            if let Some(e) = tool.journal().get(request) {
-                if e.hash != hash {
-                    return Err(Error::Reused);
-                }
-                e.result.clone()
+            let bytes =
+                serde_json::to_vec(&(base, mode, calls)).map_err(|_| Error::invalid("input"))?;
+            let body = format!("sha256:{}", crate::state::hex(Sha256::digest(bytes)));
+            if let Some(reply) = tool.previous(request, &body)? {
+                answer(reply)?
             } else {
                 tool.check(base)?;
                 let mut draft = tool.draft()?;
@@ -266,13 +276,27 @@ fn execute<T: Tool>(tool: &mut T, r: &Request) -> Result<Value> {
                 }
                 let chosen = initial.max(mode.unwrap_or(initial)).max(tool.policy(r)?);
                 let value = tool.preview(&draft, chosen)?;
-                let journal = tool.journal().record(request, hash, value.clone());
+                // 大きい結果が古い依頼の記録を押し出さないよう、記録では省く。
+                let mut result = value.to_string();
+                if result.len() > RESULT {
+                    result = json!({"omitted":true}).to_string();
+                }
+                let record = Record {
+                    id: request.clone(),
+                    body,
+                    time: *time,
+                    result: result.clone(),
+                };
                 tool.check(base)?;
                 if tool.policy(r)? > chosen {
                     return Err(Error::Denied);
                 }
-                tool.commit(draft, chosen, journal)?;
-                value
+                let reply = tool.commit(draft, chosen, record)?;
+                if reply.result == result {
+                    json!({"stamp":reply.stamp,"result":value})
+                } else {
+                    answer(reply)?
+                }
             }
         }
     };
@@ -280,24 +304,5 @@ fn execute<T: Tool>(tool: &mut T, r: &Request) -> Result<Value> {
     Ok(result)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn retention() {
-        let mut j = Journal::default();
-        for i in 0..1025 {
-            j.0.push(Entry {
-                at: if i == 100 { 0 } else { now() },
-                id: i.to_string(),
-                hash: [0; 32],
-                result: Value::Null,
-            });
-        }
-        let j = j.record("last", [0; 32], Value::Null);
-        assert_eq!(j.0.len(), 1024);
-        assert!(j.get("0").is_none());
-        assert!(j.get("100").is_none());
-        assert!(j.get("last").is_some());
-    }
-}
+#[cfg(all(test, feature = "store"))]
+mod tests;

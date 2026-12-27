@@ -5,13 +5,22 @@ pub mod bridge;
 pub mod history;
 #[cfg(any(feature = "store", feature = "works"))]
 mod name;
-#[cfg(any(feature = "store", feature = "history"))]
+#[cfg(any(feature = "store", feature = "history", feature = "bridge"))]
+#[cfg_attr(not(any(feature = "store", feature = "history")), allow(dead_code))]
 mod shared;
-#[cfg(any(feature = "store", feature = "history"))]
+#[cfg(any(feature = "store", feature = "history", feature = "bridge"))]
 pub mod state;
 #[cfg(feature = "store")]
 pub mod store;
-#[cfg(all(unix, any(feature = "history", feature = "store", feature = "works")))]
+#[cfg(all(
+    unix,
+    any(
+        feature = "history",
+        feature = "store",
+        feature = "works",
+        feature = "bridge"
+    )
+))]
 mod sync;
 #[cfg(feature = "works")]
 pub mod works;

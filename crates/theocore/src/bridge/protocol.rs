@@ -46,6 +46,8 @@ fn schema(op: Operation, fixed: bool) -> Value {
             properties[key] = json!({"type":"string"});
             required.push(key)
         }
+        properties["time"] =
+            json!({"type":"integer","minimum":0,"description":"依頼を出した時刻（Unixミリ秒）"});
         properties["mode"] = json!({"enum":["auto","alternative","diff"]});
     }
     json!({"name":op.name,"description":op.description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":read,"destructiveHint":op.destructive,"idempotentHint":true,"openWorldHint":false}})
@@ -76,6 +78,10 @@ fn invoke<T: Tool>(op: Operation, fixed: Option<&Path>, mut args: Value) -> Resu
         let map = args.as_object_mut().unwrap();
         map.remove("base");
         map.remove("request");
+        let time = map
+            .remove("time")
+            .map(|v| v.as_u64().ok_or_else(|| Error::invalid("time")))
+            .transpose()?;
         let mode = map
             .remove("mode")
             .map(serde_json::from_value)
@@ -84,6 +90,7 @@ fn invoke<T: Tool>(op: Operation, fixed: Option<&Path>, mut args: Value) -> Resu
         Request::Change {
             base,
             request,
+            time,
             mode,
             calls: vec![call],
         }
@@ -148,7 +155,7 @@ fn command<T: Tool>(cmd: &str, args: &[String]) -> Result<Option<Value>> {
     if cmd == "mcp" && args.len() == 2 {
         return mcp::<T>(Some(work)).map(|_| None);
     }
-    if args.len() != 4 {
+    if args.len() != 4 && !(cmd == "status" && args.len() == 6 && options.get("time").is_some()) {
         return Err(Error::invalid("arguments"));
     }
     if cmd == "status" {
@@ -156,6 +163,14 @@ fn command<T: Tool>(cmd: &str, args: &[String]) -> Result<Option<Value>> {
             &work,
             &Request::Status {
                 request: string(&options, "request")?,
+                time: options
+                    .get("time")
+                    .map(|_| {
+                        string(&options, "time")?
+                            .parse()
+                            .map_err(|_| Error::invalid("time"))
+                    })
+                    .transpose()?,
             },
         )
         .map(Some);

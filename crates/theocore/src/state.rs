@@ -2,6 +2,7 @@
 use crate::shared::{Error, Files, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(any(feature = "history", feature = "store"))]
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -26,6 +27,7 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 
+#[cfg(any(feature = "history", feature = "store"))]
 pub(crate) fn mark(hashes: &Files) -> String {
     let mut hash = Sha256::new();
     for (name, digest) in hashes {
@@ -120,7 +122,10 @@ impl State {
     fn status(&self, id: &str, time: Option<u64>) -> RequestStatus {
         if let Some(r) = self.find(id) {
             RequestStatus::Confirmed(r.confirmation())
-        } else if self.forgotten.is_some_and(|t| time.is_none_or(|v| v <= t)) {
+        } else if self
+            .forgotten
+            .is_some_and(|t| time.is_none_or(|v| v.min(now()) <= t))
+        {
             RequestStatus::Unknown
         } else {
             RequestStatus::NotConfirmed
@@ -197,7 +202,8 @@ impl State {
             Err(e) => Err(e),
         }
     }
-    pub(crate) fn previous(&self, id: &str, body: &str) -> Result<Option<Confirmation>> {
+    /// 番号と照合値が一致する確定結果を返す。
+    pub fn previous(&self, id: &str, body: &str) -> Result<Option<Confirmation>> {
         match self.find(id) {
             Some(r) if r.body != body => Err(Error::RequestMismatch),
             r => Ok(r.map(Record::confirmation)),
@@ -219,7 +225,7 @@ impl State {
         let record = Record {
             id: id.into(),
             body: body.into(),
-            time: time.unwrap_or(now),
+            time: time.unwrap_or(now).min(now),
             stamp,
             result,
             extra: BTreeMap::new(),
@@ -242,6 +248,22 @@ mod tests {
             result,
             extra: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn future_time() {
+        let (mut state, _) = State::empty()
+            .confirm("a", "b", Some(u64::MAX), "s".into(), "r".into())
+            .unwrap();
+        assert!(state.requests[0].time <= now());
+        state.forgotten = Some(now() + 60_000);
+        assert_eq!(state.status("b", Some(u64::MAX)), RequestStatus::Unknown);
+        state.forgotten = Some(1);
+        assert_eq!(state.status("b", None), RequestStatus::Unknown);
+        assert_eq!(
+            state.status("b", Some(u64::MAX)),
+            RequestStatus::NotConfirmed
+        );
     }
 
     #[test]

@@ -105,9 +105,12 @@ fn transaction() {
         assert_eq!(w.call("batch", &batch, 2)["error"]["index"], 2);
         assert_eq!(w.status()["status"], "unknown");
         let result = w.call("edit", &c, 0);
-        assert_eq!(result["base"], "1");
+        assert_eq!(result["result"]["base"], "1");
+        assert_eq!(result["stamp"], "1");
+        c["time"] = json!(u64::MAX);
         assert_eq!(w.call("edit", &c, 0), result);
-        assert_eq!(w.status()["result"], result);
+        assert_eq!(w.status()["result"], result["result"]);
+        assert_eq!(w.status()["stamp"], result["stamp"]);
         c["mode"] = json!("auto");
         assert_eq!(w.call("edit", &c, 5)["error"]["kind"], "reused");
         c["request"] = json!("二");
@@ -117,7 +120,7 @@ fn transaction() {
         w.call("edit", &c, 9);
         c["mode"] = json!("auto");
         let server = w.server(&["--diff"]);
-        assert_eq!(w.call("edit", &c, 0)["mode"], "diff");
+        assert_eq!(w.call("edit", &c, 0)["result"]["mode"], "diff");
         assert_eq!(w.call("read_word", &json!({}), 0)["pid"], server.0.id());
         let other = Work::new(grid);
         assert_eq!(other.call("read_word", &json!({}), 0)["base"], "0");
@@ -139,7 +142,7 @@ fn crash() {
             assert!(!o.status.success());
             assert_eq!(s.0.wait().unwrap().code(), Some(code));
             assert_eq!(w.status()["status"], status);
-            assert_eq!(w.call("edit", &w.change(), 0)["base"], "1");
+            assert_eq!(w.call("edit", &w.change(), 0)["result"]["base"], "1");
         }
     }
 }
@@ -169,7 +172,7 @@ fn concurrent() {
         });
         let o = child.wait_with_output().unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&o.stdout).unwrap(), second);
-        assert_eq!(second["base"], "1");
+        assert_eq!(second["result"]["base"], "1");
     }
 }
 /// 二本目が、実行中、確定の直後、持ち主の入れ替わりのどこで届いても、一度だけ適用し同じ結果を返す。
@@ -283,15 +286,56 @@ fn pending_change() {
         let result = loop {
             let status = w.status();
             if status["status"] == "applied" {
-                break status["result"].clone();
+                break json!({"result":status["result"],"stamp":status["stamp"]});
             }
             assert_eq!(status["status"], "running");
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(50));
         };
-        assert_eq!(result["base"], "1");
+        assert_eq!(result["result"]["base"], "1");
         assert_eq!(w.call("edit", &change, 0), result);
     }
+}
+
+#[test]
+fn waiting_running_applied() {
+    let w = Work::new(false);
+    let hold = w.path.join("hold");
+    fs::write(&hold, []).unwrap();
+    let _server = w.server(&["--paused"]);
+    let child = w
+        .cmd("edit")
+        .args(["--json", &w.change().to_string()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !w.path.join("queued").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(w.status()["status"], "waiting");
+    fs::write(w.path.join("resume"), []).unwrap();
+    let start = Instant::now();
+    while w.status()["status"] != "running" {
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    fs::remove_file(hold).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        w.status(),
+        json!({"status":"applied","stamp":"1","result":reply["result"]})
+    );
+    assert_eq!(
+        w.cmd("status")
+            .args(["--request", "二", "--time", &u64::MAX.to_string()])
+            .output()
+            .map(|o| serde_json::from_slice::<Value>(&o.stdout).unwrap())
+            .unwrap()["status"],
+        "not_applied"
+    );
 }
 
 #[test]
@@ -485,7 +529,7 @@ fn app_only() {
     unavailable();
 
     let _reopened = w.server(&["--app-only"]);
-    assert_eq!(call("edit", w.change(), 0)["base"], "1");
+    assert_eq!(call("edit", w.change(), 0)["result"]["base"], "1");
     assert_eq!(call("read_word", json!({}), 0)["data"]["text"], "雪");
 }
 
@@ -511,6 +555,6 @@ fn app_only_descriptions() {
 fn standalone_after_app_exit() {
     let w = Work::new(false);
     drop(w.server(&[]));
-    assert_eq!(w.call("edit", &w.change(), 0)["base"], "1");
+    assert_eq!(w.call("edit", &w.change(), 0)["result"]["base"], "1");
     assert_eq!(w.call("read_word", &json!({}), 0)["data"]["text"], "雪");
 }
