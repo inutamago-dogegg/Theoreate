@@ -92,6 +92,9 @@ impl Store {
         abreast(names, |k| read(root, layout, k.as_ref()))
     }
     pub(super) fn acquire(&self) -> Result<File> {
+        self.acquire_with_retries(20)
+    }
+    pub(super) fn acquire_with_retries(&self, retries: usize) -> Result<File> {
         if !fs::metadata(&self.root).at(&self.root)?.is_dir() {
             return Err(Error::Missing(
                 self.root.clone(),
@@ -111,10 +114,10 @@ impl Store {
             .truncate(false)
             .open(&p)
             .at(&p)?;
-        for i in 0..=20 {
+        for i in 0..=retries {
             match file.try_lock() {
                 Ok(()) => return Ok(file),
-                Err(fs::TryLockError::WouldBlock) if i < 20 => {
+                Err(fs::TryLockError::WouldBlock) if i < retries => {
                     thread::sleep(std::time::Duration::from_millis(10))
                 }
                 Err(e @ fs::TryLockError::WouldBlock) => return Err(Error::Busy(p, e.into())),
@@ -124,7 +127,9 @@ impl Store {
         unreachable!()
     }
     pub(super) fn lock(&self) -> Result<File> {
-        let file = self.acquire()?;
+        self.recover_locked(self.acquire()?)
+    }
+    pub(super) fn recover_locked(&self, file: File) -> Result<File> {
         let log = self.internal("commit.json");
         let path = self.root.join(&log);
         let patch = if local(&path)?.is_some() {

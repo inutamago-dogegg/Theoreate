@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 type Make = Box<dyn FnOnce() -> Result<Files> + Send>;
 type Reply = mpsc::Sender<Result<()>>;
 
@@ -39,23 +40,97 @@ fn copy_error(error: &Error) -> Error {
     }
 }
 
-fn save_group(store: &mut Store, mut saves: Vec<(Make, Reply)>) {
-    let mut failed = Vec::new();
-    while let Some((make, tx)) = saves.pop() {
-        match make() {
-            Ok(files) => {
-                let result = store.save(files);
-                for (_, skipped) in saves {
-                    let _ = skipped.send(result.as_ref().map(|_| ()).map_err(copy_error));
+const LOCK_LIMIT: Duration = Duration::from_secs(10);
+const FIRST_DELAY: Duration = Duration::from_millis(50);
+const MAX_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct Group {
+    saves: Vec<(Make, Reply)>,
+    replies: Vec<Reply>,
+    failed: Vec<(Reply, Error)>,
+}
+
+impl Group {
+    fn newest(&mut self) -> Option<Files> {
+        let saves = &mut self.saves;
+        while let Some((make, tx)) = saves.pop() {
+            match make() {
+                Ok(files) => {
+                    self.replies.extend(saves.drain(..).map(|(_, tx)| tx));
+                    self.replies.push(tx);
+                    return Some(files);
                 }
-                let _ = tx.send(result);
-                break;
+                Err(e) => self.failed.push((tx, e)),
             }
-            Err(e) => failed.push((tx, e)),
+        }
+        None
+    }
+
+    fn save(
+        &mut self,
+        store: &mut Store,
+        rx: &mpsc::Receiver<Job>,
+        pending: &mut Option<Job>,
+    ) -> Result<()> {
+        let Some(mut files) = self.newest() else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + LOCK_LIMIT;
+        let mut delay = FIRST_DELAY;
+        let mut receiving = pending.is_none();
+        loop {
+            let busy = match store.acquire_with_retries(0) {
+                Ok(lock) => return store.save_locked(lock, files),
+                Err(Error::Busy(path, e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    Error::Busy(path, e)
+                }
+                Err(e) => return Err(e),
+            };
+            let retry = (Instant::now() + delay).min(deadline);
+            delay = (delay * 2).min(MAX_DELAY);
+            while let Some(left) = retry.checked_duration_since(Instant::now()) {
+                if !receiving {
+                    thread::sleep(left);
+                    break;
+                }
+                match rx.recv_timeout(left) {
+                    Ok(Job::Latest(make, tx)) => self.saves.push((make, tx)),
+                    Ok(job @ Job::Once(_)) => {
+                        *pending = Some(job);
+                        receiving = false;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => receiving = false,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(busy);
+            }
+            if let Some(newer) = self.newest() {
+                files = newer;
+            }
+            if Instant::now() >= deadline {
+                return Err(busy);
+            }
         }
     }
-    for (tx, e) in failed.into_iter().rev() {
-        let _ = tx.send(Err(e));
+
+    fn finish(mut self, result: Result<()>) {
+        let last = self.replies.pop();
+        for tx in self
+            .replies
+            .into_iter()
+            .chain(self.saves.into_iter().map(|(_, tx)| tx))
+        {
+            let _ = tx.send(result.as_ref().map(|_| ()).map_err(copy_error));
+        }
+        if let Some(tx) = last {
+            let _ = tx.send(result);
+        }
+        for (tx, e) in self.failed.into_iter().rev() {
+            let _ = tx.send(Err(e));
+        }
     }
 }
 
@@ -67,18 +142,20 @@ fn run_jobs(store: &mut Store, rx: mpsc::Receiver<Job>) {
         match job {
             Job::Once(run) => run(store),
             Job::Latest(make, tx) => {
-                let mut saves = vec![(make, tx)];
+                let mut group = Group::default();
+                group.saves.push((make, tx));
                 for next in rx.try_iter() {
                     match next {
-                        Job::Latest(make, tx) => saves.push((make, tx)),
+                        Job::Latest(make, tx) => group.saves.push((make, tx)),
                         Job::Once(_) => {
                             pending = Some(next);
                             break;
                         }
                     }
                 }
-                count += saves.len() - 1;
-                save_group(store, saves);
+                let result = group.save(store, &rx, &mut pending);
+                count += group.replies.len() + group.failed.len() + group.saves.len() - 1;
+                group.finish(result);
             }
         }
         if store.notify && count < MAX_BATCH {
@@ -143,6 +220,7 @@ impl Writer {
     }
     /// 打つたびの保存に使う。連続した未着手分は新しい順に作り、最初に作れた形だけを書く。
     /// 飛ばした分にも書き終えてから同じ結果を返す。作成に失敗した分はその失敗を返す。
+    /// 作品のロック待ちでは、続けて届いた分もまとめて最初の試行から最長10秒間やり直す。
     pub fn save_latest(
         &self,
         make: impl FnOnce() -> Result<Files> + Send + 'static,

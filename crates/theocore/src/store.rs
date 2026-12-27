@@ -183,7 +183,10 @@ impl Store {
         result
     }
     fn resume(&mut self) -> Result<File> {
-        let lock = self.lock()?;
+        self.resume_with(self.acquire()?)
+    }
+    fn resume_with(&mut self, file: File) -> Result<File> {
+        let lock = self.recover_locked(file)?;
         if let Some((patch, next)) = self.pending.take() {
             self.finish(patch, next);
         }
@@ -191,10 +194,13 @@ impl Store {
     }
     /// 基準から変わったファイルだけをまとめて保存する。
     pub fn save(&mut self, next: Files) -> Result<()> {
-        self.run(|s| s.save_locked(next))
+        self.run(|s| {
+            let lock = s.acquire()?;
+            s.save_locked(lock, next)
+        })
     }
-    fn save_locked(&mut self, next: Files) -> Result<()> {
-        let _lock = self.resume()?;
+    fn save_locked(&mut self, lock: File, next: Files) -> Result<()> {
+        let _lock = self.resume_with(lock)?;
         let mut patch = self.changes(&next)?;
         if patch.is_empty() {
             return Ok(());
