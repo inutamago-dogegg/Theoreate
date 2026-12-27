@@ -1,3 +1,6 @@
+#[path = "settle_tests.rs"]
+mod settle_tests;
+
 fn settings() -> Settings {
     Settings {
         client: "other-studio".into(),
@@ -94,6 +97,9 @@ fn stdio() {
         .map_while(std::result::Result::ok)
     {
         let r: Value = serde_json::from_str(&line).unwrap();
+        if case.starts_with("settle-") && settle_tests::rpc(&case, &r, count) {
+            continue;
+        }
         if case == "record" && record_rpc(&r) {
             continue;
         }
@@ -139,7 +145,7 @@ fn stdio() {
                 count += 1;
                 println!(
                     "{}",
-                    json!({"id":2,"result":{"thread":{"id":if case=="options"{ID.to_string()}else{count.to_string()}}}})
+                    json!({"id":2,"result":{"thread":{"id":if case=="options" || case.starts_with("settle-"){ID.to_string()}else{count.to_string()}}}})
                 );
             }
             "mcpServerStatus/list" => println!(
@@ -1066,6 +1072,7 @@ fn cancellation() {
         assert_eq!(collect(&mut t).last(), Some(&Event::Cancelled));
         assert!(now.elapsed() < Duration::from_secs(3));
         assert!(c.idle.lock().unwrap().is_none());
+        c.shutdown();
         fs::remove_dir_all(dir).unwrap();
     }
 }
