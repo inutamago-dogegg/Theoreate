@@ -1356,6 +1356,23 @@ struct Fixture {
     c: Codex,
     root: Folder,
 }
+/// 自分の写しを作る。Unixでは別のプロセスに書かせる。
+/// 自分で書くと、同時に走る別の試験の子が書き込み口を引き継ぎ、写しの起動が「使用中」で断られる。
+fn copy_self(to: &Path) {
+    let from = env::current_exe().unwrap();
+    #[cfg(unix)]
+    assert!(
+        std::process::Command::new("cp")
+            .arg(from)
+            .arg(to)
+            .status()
+            .unwrap()
+            .success()
+    );
+    #[cfg(not(unix))]
+    fs::copy(from, to).unwrap();
+}
+
 impl Fixture {
     fn new(flags: &[&str]) -> Self {
         let mut s = settings();
@@ -1366,7 +1383,7 @@ impl Fixture {
         }
         if flags.contains(&"copy") {
             let bin = root.0.join("fake.exe");
-            fs::copy(env::current_exe().unwrap(), &bin).unwrap();
+            copy_self(&bin);
             s.executable = Some(bin);
         }
         let mut c = Codex::new(s);
@@ -1439,9 +1456,11 @@ impl Fixture {
     fn replace(&self) {
         let path = self.c.settings.executable.as_ref().unwrap();
         fs::rename(path, self.root.0.join("previous.exe")).unwrap();
-        fs::copy(env::current_exe().unwrap(), path).unwrap();
+        copy_self(path);
+        // Unixでは読むだけで開いても時刻を変えられる。
         fs::File::options()
-            .write(true)
+            .read(true)
+            .write(cfg!(windows))
             .open(path)
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
