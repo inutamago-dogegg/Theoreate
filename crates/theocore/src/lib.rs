@@ -1,4 +1,6 @@
 //! Theoシリーズの共通部品。約束は docs/Theocore-Build.md にある。
+#[cfg(feature = "assist")]
+pub mod assist;
 #[cfg(feature = "bridge")]
 pub mod bridge;
 #[cfg(feature = "history")]
@@ -23,6 +25,7 @@ pub mod store;
 #[cfg(all(
     unix,
     any(
+        feature = "assist",
         feature = "history",
         feature = "store",
         feature = "works",
