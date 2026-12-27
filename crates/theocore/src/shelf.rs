@@ -9,6 +9,9 @@ mod place;
 pub use place::default_dir;
 #[cfg(test)]
 mod checks;
+mod frames;
+#[cfg(test)]
+mod frames_tests;
 mod stage;
 /// 作品側の資料の分割転送。
 pub mod stream;
@@ -214,16 +217,15 @@ fn read_entry(folder: &Path, id: &str, clip: bool) -> Result<(Value, Vec<u8>)> {
     safe(folder)?;
     let path = folder.join(names(clip));
     safe(&path)?;
-    let limit = if clip { LIMIT } else { 65536 };
     let mut bytes = Vec::new();
     if !path.symlink_metadata().at(&path)?.is_file() {
         return Err(Error::Corrupt(path));
     }
     let file = fs::File::open(&path).at(&path)?;
-    file.take(limit as u64 + 1)
+    file.take(LIMIT as u64 + 1)
         .read_to_end(&mut bytes)
         .at(&path)?;
-    if bytes.len() > limit {
+    if bytes.len() > LIMIT {
         return Err(Error::TooLarge(path));
     }
     let info: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Corrupt(path.clone()))?;
@@ -233,21 +235,31 @@ fn read_entry(folder: &Path, id: &str, clip: bool) -> Result<(Value, Vec<u8>)> {
     if info["version"] != 1 || info["id"] != id {
         return Err(Error::Corrupt(path));
     }
+    frames::validate(&info).map_err(|_| Error::Corrupt(path))?;
     Ok((info, bytes))
 }
 fn newer(v: &Value) -> bool {
     v["version"].as_u64().is_some_and(|n| n >= 2)
 }
 fn load(root: &Path, id: &str, clip: bool) -> Result<(Value, Vec<u8>)> {
-    let (info, f) = stream::source(root, id, clip)?;
+    read_frame(root, id, clip, 0)
+}
+fn read_frame(root: &Path, id: &str, clip: bool, index: usize) -> Result<(Value, Vec<u8>)> {
+    let (info, f) = stream::open_frame(root, id, clip, index)?;
+    let size = if index == 0 {
+        &info["size"]
+    } else {
+        &info["frames"][index]["size"]
+    };
+    let size = size.as_u64().ok_or(Error::Invalid)?;
     let path = root.join(id);
     const MAX: u64 = 256 * 1024 * 1024;
-    if info["size"].as_u64().unwrap_or_default() > MAX {
+    if size > MAX {
         return Err(Error::TooLarge(path));
     }
     let mut bytes = vec![];
     f.take(MAX + 1).read_to_end(&mut bytes).at(&path)?;
-    if bytes.len() as u64 != info["size"].as_u64().unwrap_or_default() {
+    if bytes.len() as u64 != size {
         return Err(Error::Corrupt(path));
     }
     Ok((info, bytes))
@@ -485,6 +497,7 @@ impl Shelf {
         check(valid(id) && item.is_object())?;
         stage::clean(&self.dir);
         public(&item)?;
+        check(item.get("frames").is_none())?;
         item["id"] = json!(id);
         item["tool"] = json!(self.tool);
         item["version"] = json!(1);
@@ -498,15 +511,28 @@ impl Shelf {
             return Err(Error::TooLarge(path));
         }
         stage::publish(&self.dir, id, |temp| {
-            for key in &files {
-                let size = metadata(root, key, false)?["size"].as_u64();
-                watch.total += size.unwrap_or_default();
-            }
+            use sha2::{Digest, Sha256};
+            // 引用ごとに最大8 MiBの情報を抱えず、数えた時と同じ内容か確かめる。
+            let mut plans = Vec::new();
             for key in files {
-                stream::copy(
-                    root,
+                let seq = frames::Sequence::read(root, key, false)?;
+                watch.total += seq.bytes();
+                plans.push((key, Sha256::digest(encode(&seq.info)?), seq.missing));
+            }
+            for (key, mark, missing) in plans {
+                let info = metadata(root, key, false)?;
+                if Sha256::digest(encode(&info)?) != mark {
+                    return Err(Error::Changed(root.join(key)));
+                }
+                let rows = frames::parse(&info)?;
+                let seq = frames::Sequence {
+                    info,
+                    rows,
+                    missing,
+                };
+                seq.write(
+                    &root.join(key),
                     &temp.join("assets"),
-                    key,
                     key,
                     Some((&self.tool, None)),
                     &mut watch,
@@ -701,6 +727,10 @@ pub fn transfer_with(
                 .map(|u| json!({"id":u.id,"removed":u.removed,"reason":u.reason.reason()}))
                 .collect();
             return encode(&json!({"items":items,"unreadable":unreadable}));
+        }
+        Some("frames") => return encode(&frames::Sequence::read(from, id, clip)?.summary()),
+        Some("readFrame") => {
+            return Ok(read_frame(from, id, clip, stream::index(&req["index"])?)?.1);
         }
         Some("read") => return Ok(load(from, id, clip)?.1),
         Some("info") => return encode(&metadata(from, id, clip)?),
