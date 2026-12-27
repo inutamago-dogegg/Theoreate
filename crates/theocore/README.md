@@ -23,6 +23,10 @@ theocore = { path = "crates/theocore", features = ["store", "works"] }
 
 各ツールは、`crates/theocore/` に写しを置いて使います。写しは、リポジトリの一番上で `tools/theocore-copy` を使って作ります。元のcommitと全ファイルの照合値が `ORIGIN.json` に入り、書き換えると `cargo test -p theocore` が落ちます。**直しは必ず元(Theoreateリポジトリの `crates/theocore/`)に入れ、写し直してください。**
 
+### 保存を予約する
+
+打つたびの保存には `Writer::save_latest` を使います。続けて並んだ未着手分はまとめて保存し、飛ばした分にも保存後に同じ結果を返すので、必ず一つずつ保存したいときは `Writer::save` を使います。
+
 ### たくさんのファイルを読む
 
 一枚一ファイルの作品を開く時は、`store::abreast(一覧, 読む関数)` を使います。最大8つに分けて並べて読み、結果は渡した順に返します。保存前の確かめ、外の変更の読み直し、棚の一覧も、この部品で読みます。

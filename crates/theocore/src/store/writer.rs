@@ -1,6 +1,96 @@
 use super::*;
 use std::sync::mpsc;
-type Job = Box<dyn FnOnce(&mut Store) + Send>;
+type Make = Box<dyn FnOnce() -> Result<Files> + Send>;
+type Reply = mpsc::Sender<Result<()>>;
+
+enum Job {
+    Once(Box<dyn FnOnce(&mut Store) + Send>),
+    Latest(Make, Reply),
+}
+
+fn copy_error(error: &Error) -> Error {
+    use Error::*;
+    let copy_io = |e: &io::Error| {
+        e.raw_os_error().map_or_else(
+            || io::Error::new(e.kind(), e.to_string()),
+            io::Error::from_raw_os_error,
+        )
+    };
+    match error {
+        RequestMismatch => RequestMismatch,
+        RequestTooLarge => RequestTooLarge,
+        RequestExpired => RequestExpired,
+        Stale { current, changed } => Stale {
+            current: current.clone(),
+            changed: changed.clone(),
+        },
+        Changed(n) => Changed(n.clone()),
+        Invalid(n) => Invalid(n.clone()),
+        Unknown(n) => Unknown(n.clone()),
+        Link(p) => Link(p.clone()),
+        Busy(p, e) => Busy(p.clone(), copy_io(e)),
+        Missing(p, e) => Missing(p.clone(), copy_io(e)),
+        Corrupt(n) => Corrupt(n.clone()),
+        Newer(n) => Newer(n.clone()),
+        Full(p, e) => Full(p.clone(), copy_io(e)),
+        Denied(p, e) => Denied(p.clone(), copy_io(e)),
+        Io(p, e) => Io(p.clone(), copy_io(e)),
+        Stopped => Stopped,
+    }
+}
+
+fn save_group(store: &mut Store, mut saves: Vec<(Make, Reply)>) {
+    let mut failed = Vec::new();
+    while let Some((make, tx)) = saves.pop() {
+        match make() {
+            Ok(files) => {
+                let result = store.save(files);
+                for (_, skipped) in saves {
+                    let _ = skipped.send(result.as_ref().map(|_| ()).map_err(copy_error));
+                }
+                let _ = tx.send(result);
+                break;
+            }
+            Err(e) => failed.push((tx, e)),
+        }
+    }
+    for (tx, e) in failed.into_iter().rev() {
+        let _ = tx.send(Err(e));
+    }
+}
+
+fn run_jobs(store: &mut Store, rx: mpsc::Receiver<Job>) {
+    let mut pending = None;
+    let mut count = 0;
+    while let Some(job) = pending.take().or_else(|| rx.recv().ok()) {
+        count += 1;
+        match job {
+            Job::Once(run) => run(store),
+            Job::Latest(make, tx) => {
+                let mut saves = vec![(make, tx)];
+                for next in rx.try_iter() {
+                    match next {
+                        Job::Latest(make, tx) => saves.push((make, tx)),
+                        Job::Once(_) => {
+                            pending = Some(next);
+                            break;
+                        }
+                    }
+                }
+                count += saves.len() - 1;
+                save_group(store, saves);
+            }
+        }
+        if store.notify && count < MAX_BATCH {
+            pending = pending.or_else(|| rx.try_recv().ok());
+            if pending.is_some() {
+                continue;
+            }
+        }
+        store.flush_hook();
+        count = 0;
+    }
+}
 /// 作品の保存を順に処理するスレッド。
 pub struct Writer(mpsc::Sender<Job>, thread::JoinHandle<Result<()>>);
 // 短い連続保存をまとめつつ、読み取りだけが続いても32件ごとに通知の機会を作る。
@@ -30,17 +120,7 @@ impl Writer {
         let handle = thread::Builder::new()
             .name("保存".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    job(&mut store);
-                    for _ in 1..MAX_BATCH {
-                        if !store.notify {
-                            break;
-                        }
-                        let Ok(next) = rx.try_recv() else { break };
-                        next(&mut store);
-                    }
-                    store.flush_hook();
-                }
+                run_jobs(&mut store, rx);
                 #[cfg(feature = "history")]
                 if let Some(history) = store.history.clone()
                     && let Err(e) = history.close(&store)
@@ -61,6 +141,18 @@ impl Writer {
     pub fn save(&self, next: Files) -> Result<Receipt> {
         self.submit(move |s| s.save(next))
     }
+    /// 打つたびの保存に使う。連続した未着手分は新しい順に作り、最初に作れた形だけを書く。
+    /// 飛ばした分にも書き終えてから同じ結果を返す。作成に失敗した分はその失敗を返す。
+    pub fn save_latest(
+        &self,
+        make: impl FnOnce() -> Result<Files> + Send + 'static,
+    ) -> Result<Receipt> {
+        let (tx, rx) = mpsc::channel();
+        self.0
+            .send(Job::Latest(Box::new(make), tx))
+            .map_err(|_| Error::Stopped)?;
+        Ok(Receipt(rx))
+    }
     /// 任意の仕事を保存と同じ列に入れる。
     pub fn submit<T: Send + 'static>(
         &self,
@@ -68,9 +160,9 @@ impl Writer {
     ) -> Result<Receipt<T>> {
         let (tx, rx) = mpsc::channel();
         self.0
-            .send(Box::new(move |s| {
+            .send(Job::Once(Box::new(move |s| {
                 let _ = tx.send(job(s));
-            }))
+            })))
             .map_err(|_| Error::Stopped)?;
         Ok(Receipt(rx))
     }
