@@ -110,11 +110,45 @@ fn thousand_cards() {
         count[2],
         sizes[2] / 1024
     );
+    let mut open = Vec::new();
+    for _ in 0..5 {
+        let again = History::new(&place, |_| false, every(600_000));
+        timed(&mut open, || again.open(&raw, None)).unwrap();
+    }
+    show("作品を開いたときの確認", open);
     let mut list = Vec::new();
     for _ in 0..10 {
         timed(&mut list, || h.reader().unwrap().list());
     }
     show("一覧", list);
+    let mut branches = Vec::new();
+    let mut history = Vec::new();
+    let mut search = Vec::new();
+    let allowed = raw.keys().cloned().collect();
+    for _ in 0..3 {
+        timed(&mut branches, || h.reader().unwrap().branches());
+        timed(&mut history, || {
+            for event in h
+                .reader()
+                .unwrap()
+                .object_history("cards/5.md", |files| Ok(files.clone()))
+            {
+                event.value.unwrap();
+            }
+        });
+        timed(&mut search, || {
+            for hit in h
+                .reader()
+                .unwrap()
+                .search(&allowed, |text| text.contains("編集"))
+            {
+                hit.unwrap();
+            }
+        });
+    }
+    show("案の一覧", branches);
+    show("一枚の履歴", history);
+    show("過去の検索", search);
     fs::rename(place.join("index"), place.join("index.off")).unwrap();
     let mut rebuilt = Vec::new();
     let points = timed(&mut rebuilt, || h.reader().unwrap().list());

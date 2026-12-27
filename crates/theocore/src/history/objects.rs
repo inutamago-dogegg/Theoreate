@@ -1,0 +1,269 @@
+use super::*;
+
+/// 番号ごとの変更。片側がなければ追加または削除。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Change {
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// 取り込み案と、基準時点から今の側で変わっていた番号。
+#[derive(Debug)]
+pub struct Take {
+    pub raw: Files,
+    pub changed: BTreeSet<String>,
+}
+
+/// 一つの物の変更。None は削除、Err は読み出せなかった時点。
+#[derive(Debug)]
+pub struct ObjectEvent {
+    pub id: String,
+    pub branch: Option<String>,
+    pub value: Result<Option<String>>,
+}
+
+/// 検索で一致した中身の出現箇所。
+#[derive(Debug)]
+pub struct Occurrence {
+    pub id: String,
+    pub branch: String,
+    pub name: String,
+}
+
+/// 同じ中身をまとめた検索結果。
+#[derive(Debug)]
+pub struct Hit {
+    pub text: String,
+    pub occurrences: Vec<Occurrence>,
+}
+
+impl Reader {
+    /// 組全体を分け、番号が同じ物どうしを比べる。
+    pub fn object_diff(
+        &mut self,
+        id: &str,
+        other: Against<'_>,
+        mut split: impl FnMut(&Files) -> Result<Files>,
+    ) -> Result<BTreeMap<String, Change>> {
+        let before = split(&self.read(id, None)?)?;
+        let mut after = match other {
+            Against::Point(key) => split(&self.read(key, None)?)?,
+            Against::Current(raw) => split(raw)?,
+        };
+        let mut changes = BTreeMap::new();
+        for (key, value) in before {
+            let next = after.remove(&key);
+            if next.as_ref() != Some(&value) {
+                changes.insert(
+                    key,
+                    Change {
+                        before: Some(value),
+                        after: next,
+                    },
+                );
+            }
+        }
+        for (key, value) in after {
+            changes.insert(
+                key,
+                Change {
+                    before: None,
+                    after: Some(value),
+                },
+            );
+        }
+        Ok(changes)
+    }
+
+    /// 選んだ物だけを過去から取り込む。base は今の編集を始めた時点。
+    pub fn take_objects(
+        &mut self,
+        source: &str,
+        base: &str,
+        current: &Files,
+        selected: &BTreeSet<String>,
+        mut split: impl FnMut(&Files) -> Result<Files>,
+        join: impl FnOnce(&Files) -> Result<Files>,
+    ) -> Result<Take> {
+        let mut past = split(&self.read(source, None)?)?;
+        let mut now = split(current)?;
+        let original = if source == base {
+            None
+        } else {
+            Some(split(&self.read(base, None)?)?)
+        };
+        let mut changed = BTreeSet::new();
+        for key in selected {
+            if original.as_ref().unwrap_or(&past).get(key) != now.get(key) {
+                changed.insert(key.clone());
+            }
+            if let Some(value) = past.remove(key) {
+                now.insert(key.clone(), value);
+            } else {
+                now.remove(key);
+            }
+        }
+        Ok(Take {
+            raw: join(&now)?,
+            changed,
+        })
+    }
+
+    /// 案ごとに直前の値と比較する。反復子を保持すれば途中から再開できる。
+    pub fn object_history<'a>(
+        &'a mut self,
+        key: &'a str,
+        mut split: impl FnMut(&Files) -> Result<Files> + 'a,
+    ) -> impl Iterator<Item = ObjectEvent> + 'a {
+        let mut heads = BTreeMap::new();
+        let rows: Vec<_> = self
+            .list()
+            .into_iter()
+            .map(|e| {
+                let previous = e
+                    .point
+                    .as_ref()
+                    .ok()
+                    .and_then(|p| heads.insert(p.branch.clone(), e.id.clone()));
+                (e, previous)
+            })
+            .collect();
+        let mut values = BTreeMap::new();
+        let mut read = move |id: &str| Ok(split(&self.read(id, None)?)?.remove(key));
+        rows.into_iter().rev().filter_map(move |(entry, previous)| {
+            let id = entry.id;
+            let branch = entry.point.as_ref().ok().map(|p| p.branch.clone());
+            let value = entry
+                .point
+                .and_then(|_| values.remove(&id).unwrap_or_else(|| read(&id)));
+            if let Ok(current) = &value {
+                if let Some(prev) = previous {
+                    let older = read(&prev);
+                    let same = older.as_ref().is_ok_and(|v| v == current);
+                    values.insert(prev, older);
+                    if same {
+                        return None;
+                    }
+                } else if current.is_none() {
+                    return None;
+                }
+            }
+            Some(ObjectEvent { id, branch, value })
+        })
+    }
+
+    /// 許可した名前だけを調べる。反復子または advance で続きを読める。
+    pub fn search<'a, F: FnMut(&str) -> bool>(
+        &'a mut self,
+        allowed: &'a BTreeSet<String>,
+        matches: F,
+    ) -> Search<'a, F> {
+        Search {
+            rows: if allowed.is_empty() {
+                Vec::new()
+            } else {
+                self.list()
+            },
+            packs: self.disk.cached_packs(),
+            reader: self,
+            allowed,
+            matches,
+            groups: BTreeMap::new(),
+            order: std::collections::VecDeque::new(),
+            failed: BTreeSet::new(),
+        }
+    }
+}
+
+/// 検索の途中経過。一時停止中も書き込みを妨げない。
+pub struct Search<'a, F> {
+    reader: &'a Reader,
+    allowed: &'a BTreeSet<String>,
+    matches: F,
+    rows: Vec<Entry>,
+    groups: BTreeMap<String, Vec<Occurrence>>,
+    order: std::collections::VecDeque<String>,
+    packs: BTreeMap<String, Arc<Files>>,
+    failed: BTreeSet<String>,
+}
+
+/// 一時点の収集または一つの中身の照合を終えた結果。
+#[derive(Debug)]
+pub enum SearchStep {
+    Pending,
+    Found(Hit),
+    Done,
+}
+
+impl<F: FnMut(&str) -> bool> Search<'_, F> {
+    /// 一時点または一つの中身だけ進める。失敗の後も次へ進める。
+    pub fn advance(&mut self) -> Result<SearchStep> {
+        let dir = &self.reader.dir;
+        let disk = &self.reader.disk;
+        if let Some(entry) = self.rows.pop() {
+            let p = disk.point(dir, &entry.id)?;
+            for (name, hash) in p.files {
+                if !self.allowed.contains(&name) {
+                    continue;
+                }
+                let locations = self.groups.entry(hash.clone()).or_default();
+                if locations.is_empty() {
+                    self.order.push_back(hash);
+                }
+                locations.push(Occurrence {
+                    id: p.id.clone(),
+                    branch: p.branch.clone(),
+                    name,
+                });
+            }
+            return Ok(SearchStep::Pending);
+        }
+        let Some(hash) = self.order.pop_front() else {
+            return Ok(SearchStep::Done);
+        };
+        let occurrences = self.groups.remove(&hash).unwrap();
+        let key = disk
+            .catalog
+            .packs
+            .get(&hash)
+            .ok_or_else(|| Error::Corrupt(hash.clone()))?;
+        if self.failed.contains(key) {
+            return Err(Error::Corrupt(key.clone()));
+        }
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.packs.entry(key.clone()) {
+            match pack(&dir.join(format!("{key}.pack"))) {
+                Ok(files) => {
+                    slot.insert(Arc::new(files));
+                }
+                Err(e) => {
+                    self.failed.insert(key.clone());
+                    return Err(e);
+                }
+            }
+        }
+        let text = self.packs[key].get(&hash).ok_or(Error::Corrupt(hash))?;
+        if (self.matches)(text) {
+            Ok(SearchStep::Found(Hit {
+                text: text.clone(),
+                occurrences,
+            }))
+        } else {
+            Ok(SearchStep::Pending)
+        }
+    }
+}
+
+impl<F: FnMut(&str) -> bool> Iterator for Search<'_, F> {
+    type Item = Result<Hit>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.advance() {
+                Ok(SearchStep::Pending) => continue,
+                Ok(SearchStep::Done) => return None,
+                Ok(SearchStep::Found(hit)) => return Some(Ok(hit)),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}

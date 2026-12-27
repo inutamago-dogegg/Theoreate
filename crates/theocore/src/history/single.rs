@@ -621,6 +621,34 @@ fn branch_crashes() {
 }
 
 #[test]
+fn unreadable_last_point_is_recorded_again() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    let first = h.branch().unwrap();
+    let last = h.save(&raw("今"), Reason::Auto, None).unwrap();
+    // 大きさと更新時刻が同じまま、中身だけ壊れた形。
+    let path = h.0.dir.join(format!("{last}.point"));
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let again = h.save(&raw("今"), Reason::Auto, None).unwrap();
+    assert_ne!(again, last);
+    let mut r = h.reader().unwrap();
+    assert!(matches!(r.read(&last, None), Err(Error::Corrupt(_))));
+    assert_eq!(r.read(&again, None).unwrap(), raw("今"));
+    let p = h.prepare(&raw("今"), None, &first).unwrap();
+    assert_eq!(p.restored.raw, raw("元"));
+}
+
+#[test]
 fn lost_fork_then_old_edit() {
     let dir = Temp::new();
     let h = history(&dir.0);
@@ -749,6 +777,233 @@ fn added_retry_and_retention() {
             .count(),
         2
     );
+}
+
+#[test]
+fn auto_uses_memory_then_checks_another_writer_after_clock_reset() {
+    let dir = Temp::new();
+    let clock = Arc::new(AtomicU64::new(100));
+    let open = || {
+        let clock = clock.clone();
+        History::new(
+            &dir.0.join("history"),
+            |_| false,
+            Options {
+                interval: 10,
+                now: Arc::new(move || clock.load(Ordering::Relaxed)),
+            },
+        )
+    };
+    let h = open();
+    h.open(&raw("元"), None).unwrap();
+    let first = h.branch().unwrap();
+    let moved = dir.0.join("offline");
+    fs::rename(&h.0.dir, &moved).unwrap();
+    fs::write(&h.0.dir, b"?").unwrap();
+    clock.store(101, Ordering::Relaxed);
+    assert_eq!(h.auto(&raw("途中")).unwrap(), first);
+    fs::remove_file(&h.0.dir).unwrap();
+    fs::rename(moved, &h.0.dir).unwrap();
+    clock.store(109, Ordering::Relaxed);
+    let other = open().save(&raw("外"), Reason::Auto, None).unwrap();
+    clock.store(110, Ordering::Relaxed);
+    assert_eq!(h.auto(&raw("途中")).unwrap(), other);
+    clock.store(1, Ordering::Relaxed);
+    assert_eq!(h.auto(&raw("途中")).unwrap(), other);
+    clock.store(11, Ordering::Relaxed);
+    assert_ne!(h.auto(&raw("後")).unwrap(), other);
+}
+
+fn split_objects(files: &Files) -> Result<Files> {
+    files["draft"]
+        .split_whitespace()
+        .map(|item| {
+            let (key, value) = item
+                .split_once('=')
+                .ok_or_else(|| Error::Invalid(item.into()))?;
+            Ok((key.into(), value.into()))
+        })
+        .collect()
+}
+
+#[test]
+fn object_changes_and_selective_take() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("a=1 b=2 c=3"), None).unwrap();
+    let source = h.branch().unwrap();
+    let base = h.save(&raw("a=1 c=3 d=2"), Reason::Auto, None).unwrap();
+    let now = raw("a=4 c=5 d=2");
+    let mut r = h.reader().unwrap();
+    let diff = r
+        .object_diff(&source, Against::Point(&base), split_objects)
+        .unwrap();
+    assert_eq!(diff.len(), 2);
+    assert_eq!(diff["b"].after, None);
+    assert_eq!(diff["d"].before, None);
+    let diff = r
+        .object_diff(&source, Against::Current(&now), split_objects)
+        .unwrap();
+    assert_eq!(
+        diff["a"],
+        Change {
+            before: Some("1".into()),
+            after: Some("4".into())
+        }
+    );
+    assert!(
+        r.object_diff(
+            &source,
+            Against::Current(&raw("c=3 a=1 b=2")),
+            split_objects
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(matches!(
+        r.object_diff(&source, Against::Current(&raw("?")), split_objects),
+        Err(Error::Invalid(_))
+    ));
+    let selected = ["a".into(), "b".into(), "d".into()].into();
+    let take = r
+        .take_objects(&source, &base, &now, &selected, split_objects, |objects| {
+            Ok(raw(&objects
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" ")))
+        })
+        .unwrap();
+    assert_eq!(take.raw, raw("a=1 b=2 c=5"));
+    assert_eq!(take.changed, BTreeSet::from(["a".into()]));
+    assert!(matches!(
+        r.take_objects(&source, &base, &now, &selected, split_objects, |_| Err(
+            Error::Stopped
+        )),
+        Err(Error::Stopped)
+    ));
+    assert_eq!(h.reader().unwrap().list().len(), 2);
+}
+
+#[test]
+fn object_events_across_branches_and_damage() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("a=1"), None).unwrap();
+    let first = h.branch().unwrap();
+    let bad = h.save(&raw("a=1 b=2"), Reason::Auto, None).unwrap();
+    let deleted = h.save(&raw("b=2"), Reason::Auto, None).unwrap();
+    let back = h.save(&raw("a=1"), Reason::Auto, None).unwrap();
+    let fork = h
+        .prepare_fork(&raw("a=1"), None, None, "別".into())
+        .unwrap();
+    let branch = fork.restored.after.clone();
+    fork.done().unwrap();
+    let mut r = h.reader().unwrap();
+    assert_eq!(r.object_history("a", split_objects).count(), 4);
+    fs::write(h.0.dir.join(format!("{bad}.point")), b"?").unwrap();
+    let mut events = r.object_history("a", split_objects);
+    assert_eq!(events.next().unwrap().branch, Some(branch));
+    let rest: Vec<_> = events.collect();
+    assert_eq!(
+        rest.iter().map(|e| &e.id).collect::<Vec<_>>(),
+        [&back, &deleted, &bad, &first]
+    );
+    assert_eq!(rest[0].value.as_ref().unwrap().as_deref(), Some("1"));
+    assert!(rest[1].value.as_ref().unwrap().is_none());
+    assert!(matches!(rest[2].value, Err(Error::Corrupt(_))));
+    assert!(rest[3].value.is_ok());
+}
+
+#[test]
+fn search_groups_only_allowed_text_and_survives_cleanup() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    let mut files = raw("同じ");
+    files.insert("private".into(), "秘密".into());
+    files.insert("other".into(), "同じ".into());
+    h.open(&files, None).unwrap();
+    for i in 0..4 {
+        files.insert("draft".into(), i.to_string());
+        h.save(&files, Reason::Auto, None).unwrap();
+    }
+    let allowed = BTreeSet::from(["draft".into(), "other".into()]);
+    let mut r = h.reader().unwrap();
+    let mut seen = BTreeSet::new();
+    let mut hits = r.search(&allowed, |s| {
+        assert!(seen.insert(s.to_string()));
+        true
+    });
+    assert!(matches!(hits.advance(), Ok(SearchStep::Pending)));
+    assert_eq!(hits.next().unwrap().unwrap().text, "3");
+    let same = hits.next().unwrap().unwrap();
+    assert_eq!(same.text, "同じ");
+    assert_eq!(same.occurrences.len(), 6);
+    assert!(same.occurrences.iter().all(|o| allowed.contains(&o.name)));
+    assert_eq!(hits.count(), 3);
+    assert!(!seen.contains("秘密"));
+    let mut hits = r.search(&allowed, |_| true);
+    hits.next().unwrap().unwrap();
+    let later = History::new(
+        &h.0.dir,
+        |_| false,
+        Options {
+            interval: 0,
+            now: Arc::new(|| 40 * 86_400_000),
+        },
+    );
+    assert!(later.prune(0).unwrap() > 0);
+    later.compact().unwrap();
+    let remaining: Vec<_> = hits.collect();
+    assert_eq!(remaining.len(), 4);
+    for hit in remaining.into_iter().flatten() {
+        assert_ne!(hit.text, "秘密");
+    }
+}
+
+#[test]
+fn index_rebuild_and_point_verification() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("一"), None).unwrap();
+    let first = h.branch().unwrap();
+    let index = h.0.dir.join("index");
+    let stale = fs::read(&index).unwrap();
+    let last = h.save(&raw("二"), Reason::Auto, None).unwrap();
+    let mut old: serde_json::Value = decode(&index, "index").unwrap();
+    let map = old.as_object_mut().unwrap();
+    map.remove("stamps");
+    map.remove("sources");
+    map.get_mut("points")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    for data in [
+        None,
+        Some(stale),
+        Some(encode("index", &old)),
+        Some(vec![1]),
+    ] {
+        if let Some(bytes) = data {
+            fs::write(&index, bytes).unwrap();
+        } else {
+            fs::remove_file(&index).unwrap();
+        }
+        let mut r = h.reader().unwrap();
+        assert_eq!(r.list().len(), 2);
+        assert_eq!(r.branches()[0].last, last);
+        assert_eq!(r.read(&first, None).unwrap(), raw("一"));
+        h.save(&raw("二"), Reason::Auto, None).unwrap();
+        let copy: Catalog = decode(&index, "index").unwrap();
+        assert_eq!(copy.stamps.len(), 2);
+        assert!(copy.points.iter().all(|p| p.files.is_empty()));
+    }
+    let mut reader = h.reader().unwrap();
+    fs::write(h.0.dir.join(format!("{first}.point")), b"?").unwrap();
+    assert!(matches!(reader.read(&first, None), Err(Error::Corrupt(_))));
+    assert!(h.save(&raw("三"), Reason::Auto, None).is_err());
+    assert!(h.reader().unwrap().list()[0].point.is_err());
 }
 
 #[test]

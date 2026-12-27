@@ -104,6 +104,10 @@ fn labels(path: &Path) -> Result<Option<Labels>> {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Catalog {
     pub points: Vec<Point>,
+    #[serde(default)]
+    pub stamps: Files,
+    #[serde(default)]
+    sources: BTreeMap<String, BTreeSet<String>>,
     pub packs: Files,
     pub broken: BTreeSet<String>,
     pub last: u64,
@@ -121,11 +125,20 @@ pub(super) struct Disk {
     pub damaged_labels: bool,
     pub broken_parents: BTreeSet<String>,
     pub rebuilt: bool,
+    pub damaged: BTreeSet<String>,
     cache: VecDeque<(String, Arc<Files>)>,
 }
 
 impl Disk {
     pub fn scan(dir: &Path, fresh: bool) -> Result<Self> {
+        Self::scan_inner(dir, fresh, false)
+    }
+
+    pub(super) fn snapshot(dir: &Path) -> Result<Self> {
+        Self::scan_inner(dir, false, true)
+    }
+
+    fn scan_inner(dir: &Path, fresh: bool, reading: bool) -> Result<Self> {
         local(
             dir.parent()
                 .ok_or_else(|| Error::Invalid(dir.display().to_string()))?,
@@ -179,46 +192,71 @@ impl Disk {
             d.catalog.intent = c.intent.clone();
             d.catalog.last = d.catalog.last.max(c.last);
         }
-        if !fresh
-            && let Ok(c) = cached
-            && c.inventory == inventory
-            && c.broken.is_empty()
-            && c.last >= d.catalog.last
-            && c.points.iter().all(|p| serial(&p.id).is_some())
-            && c.packs.values().all(|id| serial(id).is_some())
-        {
-            d.catalog = c;
-            d.catalog.points.sort_by(chronological);
-            return Ok(d);
+        let mut old = cached.unwrap_or_default();
+        let reuse = !fresh && old.packs.values().all(|id| serial(id).is_some());
+        let unchanged = |name: &str| reuse && inventory.get(name) == old.inventory.get(name);
+        d.rebuilt = !reuse || inventory != old.inventory;
+        let mut rows: BTreeMap<_, _> = old.points.into_iter().map(|p| (p.id.clone(), p)).collect();
+        let mut retained = BTreeSet::new();
+        for (hash, id) in old.packs {
+            let name = format!("{id}.pack");
+            if inventory.contains_key(&name) && unchanged(&name) {
+                retained.insert(id.clone());
+                d.catalog.packs.insert(hash, id);
+            }
         }
-        d.rebuilt = true;
-        for name in inventory.keys() {
-            let (id, kind) = name.rsplit_once('.').unwrap();
-            let path = dir.join(name);
-            let result = if kind == "point" {
-                decode::<Point>(&path, kind).and_then(|p| {
-                    if p.id != id || serial(&p.branch).is_none() {
-                        d.broken_parents.extend(p.parent);
-                        return Err(Error::Corrupt(name.clone()));
+        for name in inventory.keys().filter(|n| n.ends_with(".pack")) {
+            let id = name.strip_suffix(".pack").unwrap();
+            if retained.contains(id) {
+                continue;
+            }
+            d.rebuilt = true;
+            match pack(&dir.join(name)) {
+                Ok(files) => {
+                    for hash in files.keys() {
+                        d.catalog.packs.insert(hash.clone(), id.into());
                     }
-                    d.catalog.points.push(p);
-                    Ok(())
-                })
-            } else {
-                pack(&path).map(|files| {
-                    for hash in files.into_keys() {
-                        d.catalog.packs.insert(hash, id.into());
+                    if reading {
+                        d.cache.push_back((id.into(), Arc::new(files)));
                     }
-                })
-            };
-            if let Err(e) = result {
-                if kind == "point" {
+                }
+                Err(e) => d.warn(e),
+            }
+        }
+        for name in inventory.keys().filter(|n| n.ends_with(".point")) {
+            let id = name.strip_suffix(".point").unwrap();
+            if unchanged(name) {
+                if old.broken.contains(id) {
                     d.catalog.broken.insert(id.into());
+                    d.warn(Error::Corrupt(name.clone()));
+                    continue;
                 }
-                if let Error::Newer(n) = &e {
-                    d.newer = Some(n.clone());
+                if let Some(p) = rows.remove(id)
+                    && serial(&p.branch).is_some()
+                    && let Some(mark) = old.stamps.remove(id)
+                    && let Some(keys) = old.sources.remove(id)
+                    && keys.is_subset(&retained)
+                {
+                    d.catalog.stamps.insert(id.into(), mark);
+                    d.catalog.sources.insert(id.into(), keys);
+                    d.catalog.points.push(p);
+                    continue;
                 }
-                d.warning = Some(e);
+            }
+            d.rebuilt = true;
+            match decode::<Point>(&dir.join(name), "point") {
+                Ok(p) if p.id == id && serial(&p.branch).is_some() => d.insert(p),
+                result => {
+                    let error = match result {
+                        Ok(p) => {
+                            d.broken_parents.extend(p.parent);
+                            Error::Corrupt(name.clone())
+                        }
+                        Err(e) => e,
+                    };
+                    d.catalog.broken.insert(id.into());
+                    d.warn(error);
+                }
             }
         }
         d.catalog.points.sort_by(chronological);
@@ -235,17 +273,25 @@ impl Disk {
 
     pub fn index(&self, dir: &Path) -> Result<()> {
         self.writable()?;
-        // 自動記録で比較するのは各案の末尾だけ。過去の全ファイル表を毎回書き直さない。
-        let mut seen = BTreeSet::new();
-        let mut points = Vec::new();
-        for p in self.catalog.points.iter().rev() {
-            if seen.insert(&p.branch) {
-                points.push(p.clone());
-            }
-        }
-        points.reverse();
+        let points = self
+            .catalog
+            .points
+            .iter()
+            .map(|p| Point {
+                id: p.id.clone(),
+                time: p.time,
+                branch: p.branch.clone(),
+                parent: p.parent.clone(),
+                from: p.from.clone(),
+                reason: p.reason,
+                files: Files::new(),
+                request: None,
+            })
+            .collect();
         let copy = Catalog {
             points,
+            stamps: self.catalog.stamps.clone(),
+            sources: self.catalog.sources.clone(),
             packs: self.catalog.packs.clone(),
             broken: self.catalog.broken.clone(),
             last: self.catalog.last,
@@ -253,6 +299,50 @@ impl Disk {
             intent: self.catalog.intent.clone(),
         };
         put(dir, "index", &encode("index", &copy))
+    }
+
+    fn warn(&mut self, e: Error) {
+        if let Error::Newer(n) = &e {
+            self.newer = Some(n.clone());
+        }
+        self.warning = Some(e);
+    }
+
+    pub(super) fn insert(&mut self, p: Point) {
+        self.catalog
+            .stamps
+            .insert(p.id.clone(), state::mark(&p.files));
+        let keys: Option<BTreeSet<_>> = p
+            .files
+            .values()
+            .map(|h| self.catalog.packs.get(h).cloned())
+            .collect();
+        if let Some(keys) = keys {
+            self.catalog.sources.insert(p.id.clone(), keys);
+        } else {
+            self.damaged.insert(p.id.clone());
+        }
+        self.catalog.points.push(p);
+    }
+
+    pub(super) fn point(&self, dir: &Path, id: &str) -> Result<Point> {
+        if self.catalog.broken.contains(id) {
+            return Err(Error::Corrupt(id.into()));
+        }
+        let mark = self
+            .catalog
+            .stamps
+            .get(id)
+            .ok_or_else(|| Error::Unknown(id.into()))?;
+        let p: Point = decode(&dir.join(format!("{id}.point")), "point")?;
+        if p.id != id || serial(&p.branch).is_none() || state::mark(&p.files) != *mark {
+            return Err(Error::Corrupt(id.into()));
+        }
+        Ok(p)
+    }
+
+    pub(super) fn cached_packs(&mut self) -> BTreeMap<String, Arc<Files>> {
+        self.cache.drain(..).collect()
     }
 
     pub fn add(
@@ -319,18 +409,7 @@ impl Disk {
     }
 
     pub fn get(&mut self, dir: &Path, id: &str, names: Option<&BTreeSet<String>>) -> Result<Files> {
-        let p = self
-            .catalog
-            .points
-            .iter()
-            .find(|p| p.id == id)
-            .ok_or_else(|| {
-                if self.catalog.broken.contains(id) {
-                    Error::Corrupt(id.into())
-                } else {
-                    Error::Unknown(id.into())
-                }
-            })?;
+        let p = self.point(dir, id)?;
         let mut groups: BTreeMap<&str, Vec<(&String, &String)>> = BTreeMap::new();
         for (name, hash) in &p.files {
             if names.is_none_or(|s| s.contains(name)) {

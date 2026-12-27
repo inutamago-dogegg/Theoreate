@@ -76,7 +76,7 @@ impl Reader {
                     name: label.and_then(|l| l["name"].as_str()).map(str::to_owned),
                     deleted: label.and_then(|l| l["deleted"].as_u64()),
                     labels_damaged: self.disk.damaged_labels,
-                    stamp: state::mark(&last.files),
+                    stamp: self.disk.catalog.stamps[&last.id].clone(),
                 }
             })
             .collect()
@@ -232,7 +232,15 @@ impl History {
             body,
             raw,
         } = request;
-        let mut d = self.load(true)?;
+        let mut d = self.load(false)?;
+        // 依頼の確定は写しだけで判断しない。
+        for i in 0..d.catalog.points.len() {
+            let p = &d.catalog.points[i];
+            if p.reason == Reason::Added {
+                let full = d.point(&self.0.dir, &p.id)?;
+                d.catalog.points[i] = full;
+            }
+        }
         d.writable()?;
         let body = format!("sha256:{}", digest(body));
         if let Some(reply) = d.added(id, Some(&body), Some(branch))? {
@@ -251,7 +259,7 @@ impl History {
         if let Some(bad) = d.catalog.broken.first() {
             return Err(Error::Corrupt(bad.clone()).into());
         }
-        let last = d.active(branch)?;
+        let last = d.point(&self.0.dir, &d.active(branch)?.id)?;
         let current = state::mark(&last.files);
         if current != seen {
             let changed = d
@@ -259,7 +267,9 @@ impl History {
                 .points
                 .iter()
                 .rev()
-                .find(|p| state::mark(&p.files) == seen)
+                .find(|p| d.catalog.stamps[&p.id] == seen)
+                .map(|p| d.point(&self.0.dir, &p.id))
+                .transpose()?
                 .map(|p| {
                     p.files
                         .keys()

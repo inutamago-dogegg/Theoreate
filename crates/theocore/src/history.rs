@@ -27,6 +27,8 @@ mod branches;
 pub(crate) use branches::Target;
 pub use branches::{Addition, Branch, BranchError};
 mod imports;
+mod objects;
+pub use objects::{Change, Hit, ObjectEvent, Occurrence, Search, SearchStep, Take};
 mod locking;
 #[path = "history/maintenance.rs"]
 mod maintenance;
@@ -69,6 +71,7 @@ pub struct Point {
 pub struct Entry {
     pub id: String,
     pub label: Option<String>,
+    pub stamp: Option<String>,
     pub point: Result<Point>,
 }
 
@@ -119,9 +122,16 @@ struct Session {
     dir: PathBuf,
     options: Options,
     branch: Mutex<Option<String>>,
+    last: Mutex<Option<LastRecord>>,
     pending: Mutex<Option<Point>>,
     /// 記録できなかった形と、そのときの案。
     deferred: Mutex<Option<(Option<String>, Files)>>,
+}
+
+struct LastRecord {
+    branch: String,
+    id: String,
+    start: u64,
 }
 
 /// 保存とは独立した読み取り用の写し。
@@ -189,6 +199,7 @@ impl History {
             options,
             lock: Box::new(lock),
             branch: Mutex::new(None),
+            last: Mutex::new(None),
             pending: Mutex::new(None),
             deferred: Mutex::new(None),
         }))
@@ -330,16 +341,37 @@ impl History {
         if let Some(e) = d.warning {
             return Err(e);
         }
-        Ok(d.catalog.points.last().map(|p| state::mark(&p.files)))
+        Ok(d.catalog
+            .points
+            .last()
+            .map(|p| d.catalog.stamps[&p.id].clone()))
     }
     /// 編集後に間隔を見て自動で記録する。
     pub fn auto(&self, raw: &Files) -> Result<String> {
-        let result = self.capture(raw, Reason::Auto, None, true);
+        let result = self.auto_inner(raw);
         if matches!(result, Err(Error::Busy(..))) {
             *self.0.deferred.lock().unwrap() = Some((self.branch(), raw.clone()));
         }
         result
     }
+    fn auto_inner(&self, raw: &Files) -> Result<String> {
+        self.check_busy()?;
+        let branch = self.branch();
+        if self.0.pending.lock().unwrap().is_none() && self.0.deferred.lock().unwrap().is_none() {
+            let mut last = self.0.last.lock().unwrap();
+            if let Some(record) = last.as_mut()
+                && Some(&record.branch) == branch.as_ref()
+            {
+                let now = (self.0.options.now)();
+                record.start = now.min(record.start);
+                if now - record.start < self.0.options.interval {
+                    return Ok(record.id.clone());
+                }
+            }
+        }
+        self.capture(raw, Reason::Auto, None, true)
+    }
+
     /// 間隔によらず今の形を残す。名前があれば時点に付ける。
     pub fn save(&self, raw: &Files, reason: Reason, name: Option<String>) -> Result<String> {
         self.capture(raw, reason, name, false)
@@ -371,6 +403,13 @@ impl History {
         let mut d = self.load(false)?;
         self.flush_deferred(&mut d)?;
         if use_interval && self.0.pending.lock().unwrap().is_none() {
+            let previous = self
+                .0
+                .last
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|last| last.id.clone());
             let branch = self.branch();
             if let Some(p) = d
                 .catalog
@@ -378,7 +417,9 @@ impl History {
                 .iter()
                 .rev()
                 .find(|p| Some(&p.branch) == branch.as_ref())
-                && (self.0.options.now)().saturating_sub(p.time) < self.0.options.interval
+                && let Some(elapsed) = (self.0.options.now)().checked_sub(p.time)
+                && elapsed < self.0.options.interval
+                && previous.as_ref() != Some(&p.id)
             {
                 d.writable()?;
                 if d.rebuilt {
@@ -387,6 +428,11 @@ impl History {
                 if let Some(e) = d.warning {
                     return Err(e);
                 }
+                *self.0.last.lock().unwrap() = Some(LastRecord {
+                    branch: p.branch.clone(),
+                    id: p.id.clone(),
+                    start: p.time,
+                });
                 return Ok(p.id.clone());
             }
         }
@@ -484,7 +530,7 @@ impl History {
         let dir = &self.0.dir;
         if !d.catalog.points.iter().any(|q| q.id == p.id) {
             d.add(dir, format!("{}.point", p.id), "point", p)?;
-            d.catalog.points.push(p.clone());
+            d.insert(p.clone());
             d.catalog.points.sort_by(chronological);
         }
         d.catalog.intent = None;
@@ -534,9 +580,12 @@ impl History {
         let files = hashes(self.0.ephemeral, raw);
         let time = last.map_or(now, |p| now.max(p.time));
         let parent = last.map(|p| p.id.clone());
-        let id = if let Some(p) = last
-            .filter(|p| p.files == files && files.values().all(|h| d.catalog.packs.contains_key(h)))
-        {
+        let id = if let Some(p) = last.filter(|p| {
+            // 写しを作った後に壊れていたら、同じ中身でも新しい時点を残す。
+            d.catalog.stamps[&p.id] == state::mark(&files)
+                && !d.damaged.contains(&p.id)
+                && d.point(dir, &p.id).is_ok()
+        }) {
             let id = p.id.clone();
             if reason == Reason::Opened || d.rebuilt {
                 d.index(dir)?
@@ -562,6 +611,13 @@ impl History {
             result?;
             id
         };
+        if let Some(p) = d.catalog.points.iter().find(|p| p.id == id) {
+            *self.0.last.lock().unwrap() = Some(LastRecord {
+                branch: p.branch.clone(),
+                id: id.clone(),
+                start: p.time.min(now),
+            });
+        }
         if let Some(name) = name {
             d.label(dir, &id, Some(name))?
         }
@@ -580,7 +636,7 @@ impl History {
             branch: self.branch(),
             dir: self.0.dir.clone(),
             ephemeral: self.0.ephemeral,
-            disk: Disk::scan(&self.0.dir, true)?,
+            disk: Disk::snapshot(&self.0.dir)?,
         })
     }
 
@@ -605,7 +661,7 @@ impl History {
     ) -> Result<Prepared> {
         let reservation = locking::Reservation::new(&self.0.dir)?;
         let mut state = state.unwrap_or_else(State::new_record);
-        let mut d = self.load(true)?;
+        let mut d = self.load(false)?;
         d.writable()?;
         let dir = &self.0.dir;
         let branch = self
@@ -672,7 +728,7 @@ impl History {
         let files = hashes(ephemeral, &raw);
         let time = (self.0.options.now)().max(d.catalog.points.last().map_or(0, |p| p.time));
         let point = match target {
-            Target::Switch(id) => d.active(id)?.clone(),
+            Target::Switch(id) => d.point(dir, &d.active(id)?.id)?,
             Target::Restore(id) => Point {
                 id: if raw == *current {
                     before.clone()
@@ -754,13 +810,14 @@ impl Reader {
         let entry = |id: &String, point| Entry {
             id: id.clone(),
             label: self.disk.labels.points.get(id).cloned(),
+            stamp: c.stamps.get(id).cloned(),
             point,
         };
         let mut list: Vec<_> = c
             .points
             .iter()
             .map(|p| {
-                let point = if p.files.values().all(|h| c.packs.contains_key(h)) {
+                let point = if !self.disk.damaged.contains(&p.id) {
                     Ok(p.clone())
                 } else {
                     Err(Error::Corrupt(p.id.clone()))
@@ -787,27 +844,16 @@ impl Reader {
     pub fn diff(&self, id: &str, other: Against<'_>) -> Result<BTreeSet<String>> {
         let find = |key: &str| {
             let c = &self.disk.catalog;
-            if c.broken.contains(key) {
-                return Err(Error::Corrupt(key.into()));
-            }
-            let p = c
-                .points
-                .iter()
-                .find(|p| p.id == key)
-                .ok_or_else(|| Error::Unknown(key.into()))?;
+            let p = self.disk.point(&self.dir, key)?;
             if p.files.values().any(|h| !c.packs.contains_key(h)) {
                 return Err(Error::Corrupt(key.into()));
             }
-            Ok(&p.files)
+            Ok(p.files)
         };
         let a = find(id)?;
-        let now;
         let b = match other {
             Against::Point(key) => find(key)?,
-            Against::Current(raw) => {
-                now = hashes(self.ephemeral, raw);
-                &now
-            }
+            Against::Current(raw) => hashes(self.ephemeral, raw),
         };
         Ok(a.keys()
             .chain(b.keys())
