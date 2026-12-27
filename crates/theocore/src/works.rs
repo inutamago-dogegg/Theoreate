@@ -58,11 +58,18 @@ pub struct Inspection {
     pub duplicate: bool,
     pub suggestion: Option<String>,
 }
-fn stamp() -> u128 {
-    SystemTime::now()
+/// 時計の刻みが粗いOSでも、同じプロセスの中で二度同じ値を返さない。
+fn stamp() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos()
+        .as_nanos() as u64;
+    let last = LAST
+        .fetch_update(Relaxed, Relaxed, |last| Some(now.max(last + 1)))
+        .unwrap_or_default();
+    now.max(last + 1)
 }
 fn names(parent: &Path) -> io::Result<HashSet<String>> {
     fs::read_dir(parent)?
