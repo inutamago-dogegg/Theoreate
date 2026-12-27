@@ -244,14 +244,15 @@ impl Store {
     }
     /// 控えと現行の先頭を検証し、ツールが指定した現行名と控えを入れ替える。
     /// 戻り値は作品から外す名前。扱うファイルは、控えになくても全て退避する。
+    /// check は控えにない現行のファイルを加えるなど、戻す内容を変更できる。
     pub fn restore(
         root: &Path,
         layout: Layout,
-        check: impl FnOnce(&Files, Option<&[u8]>) -> Result<Vec<String>>,
+        check: impl FnOnce(&mut Files, Option<&[u8]>) -> Result<Vec<String>>,
     ) -> Result<PathBuf> {
         let mut s = Self::empty(root, layout)?;
         let _lock = s.lock()?;
-        let (prev, state) = s
+        let (mut prev, state) = s
             .backup_parts()?
             .ok_or_else(|| Error::Corrupt(s.previous_name()))?;
         let head = s.path(layout.head)?;
@@ -259,7 +260,8 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             r => Some(r.at(&head)?),
         };
-        let current = check(&prev, bytes.as_deref())?;
+        let current = check(&mut prev, bytes.as_deref())?;
+        s.validate(&prev)?;
         let mut patch: Patch = prev.into_iter().map(|(k, v)| (k, Some(v))).collect();
         if let Some(data) = state {
             s.check_state_version()?;

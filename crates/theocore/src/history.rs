@@ -373,13 +373,20 @@ impl History {
     /// 編集後に間隔を見て自動で記録する。
     /// ロックや自動記録に失敗すると Err。
     pub fn auto(&self, raw: &Files) -> Result<String> {
-        let result = self.auto_inner(raw);
+        self.auto_with(raw, || None)
+    }
+    pub(crate) fn auto_with(
+        &self,
+        raw: &Files,
+        read: impl FnOnce() -> Option<Files>,
+    ) -> Result<String> {
+        let result = self.auto_inner(raw, read);
         if matches!(result, Err(Error::Busy(..))) {
             *self.0.deferred.lock().unwrap() = Some((self.branch(), raw.clone()));
         }
         result
     }
-    fn auto_inner(&self, raw: &Files) -> Result<String> {
+    fn auto_inner(&self, raw: &Files, read: impl FnOnce() -> Option<Files>) -> Result<String> {
         self.check_busy()?;
         let branch = self.branch();
         if self.0.pending.lock().unwrap().is_none() && self.0.deferred.lock().unwrap().is_none() {
@@ -394,13 +401,13 @@ impl History {
                 }
             }
         }
-        self.capture(raw, Reason::Auto, None, true)
+        self.capture(raw, Reason::Auto, None, true, read)
     }
 
     /// 間隔によらず今の形を残す。名前があれば時点に付ける。
     /// ロック、時点や名前の書き込みに失敗すると Err。
     pub fn save(&self, raw: &Files, reason: Reason, name: Option<String>) -> Result<String> {
-        self.capture(raw, reason, name, false)
+        self.capture(raw, reason, name, false, || None)
     }
     fn flush_deferred(&self, d: &mut Disk) -> Result<()> {
         let deferred = self.0.deferred.lock().unwrap().take();
@@ -418,12 +425,13 @@ impl History {
         }
         Ok(())
     }
-    fn capture(
+    pub(crate) fn capture(
         &self,
         raw: &Files,
         reason: Reason,
         name: Option<String>,
         use_interval: bool,
+        read: impl FnOnce() -> Option<Files>,
     ) -> Result<String> {
         let _lock = self.lock()?;
         let mut d = self.load(false)?;
@@ -459,7 +467,8 @@ impl History {
                 return Ok(p.id.clone());
             }
         }
-        self.record(&mut d, raw, reason, name)
+        let current = read();
+        self.record(&mut d, current.as_ref().unwrap_or(raw), reason, name)
     }
 
     fn store_pack(&self, d: &mut Disk, id: &str, files: &Files, raw: &Files) -> Result<()> {

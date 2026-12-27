@@ -35,6 +35,162 @@ fn view() -> String {
     format!("{}/view.json", L.workspace)
 }
 
+fn latest(h: &History) -> Files {
+    h.reader()
+        .unwrap()
+        .read(&rows(h).last().unwrap().id, None)
+        .unwrap()
+}
+
+#[test]
+fn writer_close_includes_the_other_window() {
+    for edit_first in [false, true] {
+        let (dir, mut a, h) = setup();
+        let mut b = open(&dir).unwrap();
+        let mut expected = data(false);
+        if edit_first {
+            expected.insert("cards/1".into(), "A".into());
+            a.save(expected.clone()).unwrap();
+        }
+        let writer = Writer::start(a).unwrap();
+        let mut next = data(false);
+        next.insert("cards/2".into(), "B".into());
+        b.save(next).unwrap();
+        expected.insert("cards/2".into(), "B".into());
+        writer.close().unwrap();
+        assert_eq!(latest(&h), body(&expected));
+    }
+}
+
+#[test]
+fn explicit_points_and_conflicts_keep_the_local_baseline() {
+    let (dir, mut a, h) = setup();
+    let mut b = open(&dir).unwrap();
+    let mut other = data(false);
+    other.insert("cards/1".into(), "B".into());
+    b.save(other.clone()).unwrap();
+    for id in [
+        h.named(&a, "記録".into()).unwrap(),
+        h.saved(&a).unwrap(),
+        h.before_ai(&a).unwrap(),
+    ] {
+        assert_eq!(h.reader().unwrap().read(&id, None).unwrap(), body(&other));
+    }
+    let mut mine = data(false);
+    mine.insert("cards/1".into(), "A".into());
+    assert!(matches!(a.save(mine.clone()), Err(Error::Changed(_))));
+    h.close(&a).unwrap();
+    assert_eq!(latest(&h), body(&other));
+    assert_eq!(a.raw(), &data(false));
+    assert_eq!(a.canonical(), &data(false));
+    assert!(matches!(a.save(mine), Err(Error::Changed(_))));
+}
+
+#[test]
+fn additions_and_checked_deletions() {
+    let (dir, mut a, h) = setup();
+    let mut b = open(&dir).unwrap();
+    let mut other = data(false);
+    other.insert("cards/3".into(), "追加".into());
+    b.save(other.clone()).unwrap();
+    h.close(&a).unwrap();
+    assert_eq!(latest(&h), body(&other));
+    a.check_record(|_| false);
+    h.close(&a).unwrap();
+    assert_eq!(latest(&h), body(a.raw()));
+    other.remove("cards/2");
+    b.save(other.clone()).unwrap();
+    a.check_record(|f| f.contains_key("cards/3"));
+    h.close(&a).unwrap();
+    assert_eq!(latest(&h), body(&other));
+}
+
+#[test]
+fn missing_or_unreadable_card_keeps_local_text() {
+    let (dir, mut a, h) = setup();
+    a.check_record(|_| panic!("同じ原文を検査した"));
+    h.close(&a).unwrap();
+    fs::write(dir.join("cards/2"), [255]).unwrap();
+    h.close(&a).unwrap();
+    assert_eq!(latest(&h), body(a.raw()));
+    assert_eq!(fs::read(dir.join("cards/2")).unwrap(), [255]);
+
+    let (dir, a, h) = setup();
+    fs::remove_file(dir.join("cards/2")).unwrap();
+    h.close(&a).unwrap();
+    assert_eq!(latest(&h), body(a.raw()));
+    assert!(!dir.join("cards/2").exists());
+}
+
+#[test]
+fn unused_files_and_unfinished_writes_are_left_out() {
+    let (dir, mut a, h) = setup();
+    fs::write(dir.join("cards/9"), "使っていない").unwrap();
+    a.check_record(|f| f.remove("cards/9").is_some());
+    let count = rows(&h).len();
+    h.close(&a).unwrap();
+    assert_eq!(rows(&h).len(), count);
+    fs::write(dir.join("cards/2"), "書きかけ").unwrap();
+    let log = dir.join(L.workspace).join("commit.json");
+    fs::write(&log, "{}").unwrap();
+    h.close(&a).unwrap();
+    assert_eq!(latest(&h), body(a.raw()));
+    fs::remove_file(log).unwrap();
+    h.close(&a).unwrap();
+    assert_eq!(latest(&h)["cards/2"], "書きかけ");
+}
+
+#[test]
+fn missing_work_is_not_recreated() {
+    let dir = Folder::new();
+    let root = dir.join("work");
+    let mut a = Store::create(&root, L, data(false)).unwrap();
+    let (h, _) = a.history(Options::default());
+    fs::rename(&root, dir.join("moved")).unwrap();
+    assert!(matches!(h.close(&a), Err(Error::Missing(..))));
+    assert!(!root.exists());
+}
+
+#[test]
+fn connected_auto_reads_only_when_due() {
+    let dir = Folder::new();
+    let mut a = Store::create(&dir, L, data(false)).unwrap();
+    let mut b = open(&dir).unwrap();
+    let time = Arc::new(AtomicU64::new(DAY));
+    let checks = Arc::new(AtomicU64::new(0));
+    let count = checks.clone();
+    a.check_record(move |files| {
+        count.fetch_add(1, Ordering::Relaxed);
+        files[&view()] == "前"
+    });
+    let (h, _) = a.history(Options {
+        interval: 100,
+        ..options(&time)
+    });
+    let mut other = data(false);
+    other.insert("cards/2".into(), "B".into());
+    other.insert(view(), "別の視点".into());
+    b.save(other.clone()).unwrap();
+    let mut mine = data(false);
+    mine.insert("cards/1".into(), "A".into());
+    a.save(mine.clone()).unwrap();
+    assert_eq!(rows(&h).len(), 1);
+    assert_eq!(checks.load(Ordering::Relaxed), 0);
+    time.fetch_add(101, Ordering::Relaxed);
+    mine.insert("cards/1".into(), "続き".into());
+    a.save(mine.clone()).unwrap();
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
+    other.insert("cards/1".into(), "続き".into());
+    assert_eq!(latest(&h), body(&other));
+    assert_eq!(a.raw(), &mine);
+    assert_eq!(Store::previous(&dir, L).unwrap()["cards/2"], "前");
+    time.fetch_add(101, Ordering::Relaxed);
+    h.auto(&mine).unwrap();
+    assert_eq!(latest(&h), body(&mine));
+    h.save(&data(false), Reason::Named, None).unwrap();
+    assert_eq!(latest(&h), body(&data(false)));
+}
+
 #[test]
 fn store_keeps_pending_warnings_until_received() {
     let (_dir, mut s, h) = setup();

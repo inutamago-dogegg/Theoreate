@@ -68,6 +68,33 @@ fn reject() {
     assert_eq!(fs::read_to_string(tmp).unwrap(), "keep");
 }
 #[test]
+fn restore_can_keep_a_new_card_and_checks_added_names() {
+    let p = Folder::new();
+    let mut s = Store::create(&p, L, data(false)).unwrap();
+    s.save(data(true)).unwrap();
+    assert!(matches!(
+        Store::restore(&p, L, |prev, _| {
+            prev.insert("cards/../bad".into(), "bad".into());
+            Ok(vec![])
+        }),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(open(&p).unwrap().raw(), &data(true));
+    Store::restore(&p, L, |prev, _| {
+        prev.insert(
+            "cards/3".into(),
+            fs::read_to_string(p.join("cards/3")).unwrap(),
+        );
+        prev.insert("graph.json".into(), "1,2,3".into());
+        Ok(data(true).into_keys().collect())
+    })
+    .unwrap();
+    let restored = open(&p).unwrap();
+    assert_eq!(restored.raw()["cards/3"], "後");
+    assert_eq!(restored.raw()["cards/2"], "前");
+}
+
+#[test]
 fn recovery() {
     let p = Folder::new();
     let mut s = Store::create(&p, L, data(false)).unwrap();
