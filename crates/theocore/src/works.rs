@@ -60,16 +60,14 @@ pub struct Inspection {
 }
 /// 時計の刻みが粗いOSでも、同じプロセスの中で二度同じ値を返さない。
 fn stamp() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static LAST: AtomicU64 = AtomicU64::new(0);
+    static LAST: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
-    let last = LAST
-        .fetch_update(Relaxed, Relaxed, |last| Some(now.max(last + 1)))
-        .unwrap_or_default();
-    now.max(last + 1)
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    *last = now.max(*last + 1);
+    *last
 }
 fn names(parent: &Path) -> io::Result<HashSet<String>> {
     fs::read_dir(parent)?
