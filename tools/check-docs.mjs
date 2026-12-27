@@ -50,6 +50,8 @@ const secrets = [
   [/[A-Z]:[\\/]+Users[\\/]+(?!<|%|\$|Public\b|runneradmin\b|name\b|test\b|someone\b|作者)[^\\/\s"'`]+[\\/]/i, "パソコンの中の個人の場所"],
   // 作品の記録やクリップは、使う人のパソコンの中だけに置く。試験には example.com などの架空のリンクを使う。
   [/\b(youtu\.be\/[\w-]{11}|youtube\.com\/(watch\?v=|shorts\/|playlist\?list=)[\w-]{11}|store\.steampowered\.com\/app\/\d|nicovideo\.jp\/watch\/\w|open\.spotify\.com\/(track|album)\/|soundcloud\.com\/[\w-]+\/|[\w-]+\.bandcamp\.com\/(track|album)\/)/, "実在の作品へのリンク"],
+  // 使う人個人の記録。文書には、決まったことと理由だけを書く。
+  [/本人の(言葉|発言|要望|感想|回答|指示|選択)(は|[::])? ?[「『]|(本人|どぐえぐさん)(から|は|が)「[^」]+」と(言っ|言わ|答え|感想|話し)/, "本人の発言"],
 ];
 for (const file of files) {
   if (statSync(file).size > 4 << 20) continue;
