@@ -40,6 +40,14 @@ impl Shelf {
         for key in ["id", "version", "ext", "size", "cameFrom", "tool"] {
             check(old.get(key) == info.get(key))?;
         }
+        check(old.get("frames").is_some() == info.get("frames").is_some())?;
+        if old.get("frames").is_some() {
+            let mut before = frames::parse(&old)?;
+            let mut after = frames::parse(&info)?;
+            before.sort_unstable();
+            after.sort_unstable();
+            check(before == after)?;
+        }
         public(&info)?;
         match (old.get("snapshot"), info.get("snapshot")) {
             (Some(a), Some(b)) => check(assets(a, &path)? == assets(b, &path)?)?,
