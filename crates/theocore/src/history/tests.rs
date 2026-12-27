@@ -5,6 +5,7 @@ use crate::store::{RequestStatus, Store, Writer};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 const DAY: u64 = 86_400_000;
 fn options(time: &Arc<AtomicU64>) -> Options {
@@ -155,6 +156,111 @@ fn closing_updates_the_backup_only_with_a_checked_whole_work() {
         let known = if case < 2 { "B" } else { "前" };
         assert_eq!(latest(&h)["cards/2"], known);
     }
+}
+
+#[test]
+fn records_and_backups_never_mix_two_versions() {
+    use std::sync::atomic::AtomicBool;
+    fn numbered(n: u64) -> Files {
+        let mut raw = data(false);
+        raw.insert("cards/1".into(), n.to_string());
+        raw.insert("cards/2".into(), n.to_string());
+        raw
+    }
+    fn whole(raw: &Files) {
+        assert_eq!(raw["cards/1"], raw["cards/2"], "二つの版が混ざった");
+    }
+    let (dir, mut a, h) = setup();
+    a.save(numbered(0)).unwrap();
+    a.check_record(|f| f.contains_key("cards/1") && f.contains_key("cards/2"));
+    let done = Arc::new(AtomicBool::new(false));
+    let saves = Arc::new(AtomicU64::new(0));
+    let other = {
+        let mut b = open(&dir).unwrap();
+        let (done, saves) = (done.clone(), saves.clone());
+        thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                match b.save(numbered(saves.load(Ordering::Relaxed) + 1)) {
+                    Ok(_) => {
+                        saves.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(Error::Busy(..)) => (),
+                    Err(e) => panic!("{e:?}"),
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        })
+    };
+    let start = Instant::now();
+    let (mut recorded, mut seen) = (0, 0);
+    while recorded < 40 && start.elapsed() < Duration::from_secs(60) && !other.is_finished() {
+        // 毎回、相手が次の版を書いてから記録し、続く保存と重ねる。
+        let now = saves.load(Ordering::Relaxed);
+        if now == seen {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        seen = now;
+        let result = if recorded % 2 == 0 {
+            h.close(&a)
+        } else {
+            h.saved(&a).map(|_| ())
+        };
+        match result {
+            Ok(()) => recorded += 1,
+            Err(Error::Busy(..)) => (),
+            Err(e) => panic!("{e:?}"),
+        }
+        // 相手が控えを入れ替えている途中は、読めないことがある。
+        if let Ok(previous) = Store::previous(&dir, L) {
+            whole(&previous);
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    other.join().unwrap();
+    assert!(recorded >= 20, "{recorded}");
+    let mut reader = h.reader().unwrap();
+    let ids: Vec<_> = reader.list().into_iter().map(|e| e.id).collect();
+    assert!(ids.len() >= 10, "{}", ids.len());
+    for id in ids {
+        whole(&reader.read(&id, None).unwrap());
+    }
+    whole(&Store::previous(&dir, L).unwrap());
+}
+
+#[test]
+fn closing_waits_a_second_for_the_other_window() {
+    let (dir, mut a, h) = setup();
+    let mut mine = data(false);
+    mine.insert("cards/1".into(), "A".into());
+    a.save(mine).unwrap();
+    a.check_record(|_| true);
+    let backup = dir.join(L.workspace).join("previous.json");
+    let before = fs::read(&backup).unwrap();
+    let hold = || {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.join(L.workspace).join("lock"))
+            .unwrap();
+        file.lock().unwrap();
+        file
+    };
+    fs::write(dir.join("cards/2"), "相手").unwrap();
+    let file = hold();
+    let start = Instant::now();
+    assert!(matches!(h.close(&a), Err(Error::Busy(..))));
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_secs(1) && waited < Duration::from_secs(5));
+    assert_eq!(fs::read(&backup).unwrap(), before);
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(600));
+        drop(file);
+    });
+    h.close(&a).unwrap();
+    release.join().unwrap();
+    assert_eq!(latest(&h)["cards/2"], "相手");
+    assert_eq!(Store::previous(&dir, L).unwrap()["cards/2"], "相手");
 }
 
 #[test]

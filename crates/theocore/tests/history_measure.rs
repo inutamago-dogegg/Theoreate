@@ -74,6 +74,32 @@ fn connected_record_times() {
         timed(&mut close, || h.close(&store)).unwrap();
     }
     assert_eq!(h.reader().unwrap().list().len(), 11);
+    // 相手の窓の保存が、閉じる時の記録をどれだけ待つか。
+    store.check_record(|_| true);
+    let other =
+        Writer::start(Store::open(&dir.0, LAYOUT, |_| Ok((raw.clone(), raw.clone()))).unwrap())
+            .unwrap();
+    let (mut alone, mut waiting, mut held) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..10 {
+        raw.insert("cards/1.md".into(), format!("相手{i}"));
+        let next = raw.clone();
+        let save = || other.save_latest(move || Ok(next)).unwrap().wait().unwrap();
+        if i % 2 == 0 {
+            timed(&mut alone, save);
+            continue;
+        }
+        std::thread::scope(|s| {
+            let waiting = &mut waiting;
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                timed(waiting, save)
+            });
+            timed(&mut held, || h.close(&store)).unwrap();
+        });
+    }
+    show("相手の窓の保存（重なりなし）", alone);
+    show("相手の窓の保存（閉じる記録と重なる）", waiting);
+    show("その時の閉じる記録（控えの書き込みあり）", held);
     show("通常の保存（全件読み直しなし）", ordinary);
     show("間隔経過後の保存（全件読み直しあり）", due);
     show("閉じる時の記録（全件読み直しあり）", close);

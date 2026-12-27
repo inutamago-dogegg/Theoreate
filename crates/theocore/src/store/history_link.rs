@@ -1,5 +1,7 @@
 use super::*;
 use crate::history::{Addition, BranchError, Choice, History, Options, Reason, Restored, Target};
+/// 閉じる時に、ほかの窓の保存を待つ長さ。
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 impl Store {
     /// 時点を残す前に、手元と違うディスクの形を検査する。false なら手元の原文を残す。
     /// 作品が使っていないファイルは、ここで外せる。
@@ -61,8 +63,9 @@ impl History {
     /// 接続先が違う場合や、記録か控えを書けない場合は Err。
     pub fn close(&self, s: &Store) -> Result<()> {
         self.check(s)?;
+        let lock = self.lock_within(CLOSE_WAIT)?;
         let mut backup = Ok(());
-        self.capture(s.raw(), Reason::Auto, None, false, || {
+        self.capture_locked(lock, s.raw(), Reason::Auto, None, false, || {
             let files = s.record_files(s.raw())?;
             // 確かめていない形で、使える控えを上書きしない。
             if s.record_check.is_some() {

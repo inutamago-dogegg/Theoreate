@@ -433,7 +433,19 @@ impl History {
         use_interval: bool,
         read: impl FnOnce() -> Option<Files>,
     ) -> Result<String> {
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
+        self.capture_locked(lock, raw, reason, name, use_interval, read)
+    }
+    /// `read` もロックを持ったまま呼ぶ。Store につないだ履歴のロックは、作品の保存と同じ物。
+    pub(crate) fn capture_locked(
+        &self,
+        _lock: File,
+        raw: &Files,
+        reason: Reason,
+        name: Option<String>,
+        use_interval: bool,
+        read: impl FnOnce() -> Option<Files>,
+    ) -> Result<String> {
         let mut d = self.load(false)?;
         self.flush_deferred(&mut d)?;
         if use_interval && self.0.pending.lock().unwrap().is_none() {
