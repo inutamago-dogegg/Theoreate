@@ -4,14 +4,14 @@ use super::{Failure, State};
 #[derive(Debug, PartialEq, Eq)]
 pub struct Words {
     pub what: String,
-    pub next: String,
+    pub next: Option<String>,
     pub kept: Option<String>,
 }
 
-fn words(what: &str, next: &str, kept: bool) -> Words {
+fn words(what: &str, next: Option<&str>, kept: bool) -> Words {
     Words {
         what: what.into(),
-        next: next.into(),
+        next: next.map(Into::into),
         kept: kept.then(|| "届いた分は残っています。".into()),
     }
 }
@@ -26,7 +26,7 @@ impl State {
             Self::Searching => "出典を探しています。",
             Self::Opening(host) => return format!("{host}を開いています。"),
             Self::Writing => "返事を書いています。",
-            Self::Waiting => "まとまった返事を受け取るところです。",
+            Self::Waiting => "返事がまとまって届くのを待っています。",
         }
         .into()
     }
@@ -41,60 +41,62 @@ impl Failure {
                 "Codexが見つかりません。",
                 "Codexをインストールしてください。",
             ),
-            Self::Outdated => ("Codexの版が古くて使えません。", "Codexを更新してください。"),
-            Self::Login => ("ログインが必要です。", "Codexにログインしてください。"),
+            Self::Outdated => (
+                "Codexの版が古くて使えません。",
+                "Codexを更新してから、もう一度頼んでください。",
+            ),
+            Self::Login => (
+                "Codexへのログインが必要です。",
+                "ログインしてから、もう一度頼んでください。",
+            ),
             Self::Limit(_) => {
                 let next = returns.map_or_else(
-                    || "再び使えるまで待ってください。".into(),
-                    |t| format!("{t}以降にもう一度頼んでください。"),
+                    || "上限が戻ってから、もう一度頼んでください。".into(),
+                    |t| format!("{t}以降に、もう一度頼んでください。"),
                 );
-                return words("利用上限に達しました。", &next, kept);
+                return words("Codexの利用上限に達しました。", Some(&next), kept);
             }
             Self::Offline => (
-                "接続できませんでした。",
-                "インターネットの接続を確認してください。",
+                "Codexに接続できませんでした。",
+                "インターネットの接続を確認して、もう一度頼んでください。",
             ),
             Self::Timeout => (
-                "返事が制限時間に間に合いませんでした。",
-                "依頼を分けてみてください。",
+                "制限時間の中で返事が終わりませんでした。",
+                "もう一度頼むか、依頼を分けてください。",
             ),
-            Self::Interrupted => ("返事が途中で途切れました。", retry),
-            Self::InvalidReply => ("指定した形の返事を受け取れませんでした。", retry),
+            Self::Interrupted => ("返事が途中で切れました。", retry),
+            Self::InvalidReply => ("使える返事が届きませんでした。", retry),
             Self::Isolation => (
                 "ほかの道具を外せませんでした。",
                 "Codexの道具の設定を確認してください。",
             ),
             Self::Storage => (
-                "返事を保存できませんでした。",
-                "保存先と空き容量を確認してください。",
+                "作業用のファイルを作れませんでした。",
+                "空き容量を確認して、もう一度頼んでください。",
             ),
             Self::Busy => (
-                "使用中です。",
-                "今の依頼が終わってからもう一度頼んでください。",
+                "前の依頼がまだ終わっていません。",
+                "終わってから、もう一度頼んでください。",
             ),
             Self::Settings => (
                 "今の設定では使えません。",
                 "Codexの設定を確認してください。",
             ),
         };
-        words(what, next, kept)
+        words(what, Some(next), kept)
     }
 }
 
 /// 取りやめたときの案内。
 pub fn cancelled_words(kept: bool) -> Words {
-    words(
-        "依頼を取りやめました。",
-        "必要ならもう一度頼んでください。",
-        kept,
-    )
+    words("依頼を取りやめました。", None, kept)
 }
 
 /// 保存できなくなったときの案内。
 pub fn not_kept_words() -> Words {
     words(
-        "返事を保存できません。",
-        "必要な部分をコピーしてください。",
+        "この返事は保存されません。",
+        Some("閉じる前に、必要な部分をコピーしてください。"),
         false,
     )
 }

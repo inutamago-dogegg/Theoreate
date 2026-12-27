@@ -90,6 +90,7 @@ pub enum Failure {
     Interrupted,
     InvalidReply,
     Isolation,
+    /// 作業用のファイルを作れない。返事を残せないだけの時は Event::NotKept。
     Storage,
     Busy,
     Settings,
