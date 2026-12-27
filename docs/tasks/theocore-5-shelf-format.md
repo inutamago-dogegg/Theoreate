@@ -3,7 +3,7 @@
 別の作品で見つけた資料を、元の作品を消した後も使えるようにする。既定はドキュメントの `Theo Clips`。棚に目次を置かず、各件を並べて読む。500件(一件200カード、全部で18MB)の一覧は約0.12秒だったので、目次は作らない。
 
 - 棚は `<番号>/clip.json` と `original.<拡張子>`。構造の場合は引用した資料を `assets/<資料番号>/clip.json` と原文に写す。隠した件は `.<番号>.removed`。作品側は `refs/<番号>/info.json` と原文。番号は16進数の8-4-4-4-12桁。
-- JSON は従来の `serde_json::to_vec` のまま。版は1。任意の `origin` は tool と、省略可能な work、item、version の文字列。未知の項目を残す。構造の版だけが新しければ一覧には出す。
+- JSON は従来の `serde_json::to_vec` のまま。版は1。任意の `cameFrom`(出典の元へ戻る番号)は tool と、省略可能な work、item、version の文字列。未知の項目を残す。構造の版だけが新しければ一覧には出す。
 - `Shelf::open` に場所とツールを渡す。`list` は公開用の項目と読めなかった番号・理由を分ける。`info` と `source` で情報と原文を開く。`snapshot / add / copy / restore_asset / hide / show` で追加、取り出し、非表示と復帰を行う。`stream` は作品資料の分割転送。`transfer` の list は従来の配列、shelf は items と unreadable を返す。reason は Error の種類名。
 - 追加時に `.<番号>.part` と `.<番号>.<プロセス番号>-<連番>.old` を調べる。中の全階層を含めて一日より古く、リンクがない場合だけ、別の .old に改名してから消す。失敗は無視する。同じ番号の書きかけは Unfinished。書き終えたフォルダを改名して公開し、Unix では親を同期する。
 

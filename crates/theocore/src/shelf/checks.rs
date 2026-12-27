@@ -63,7 +63,8 @@ fn round_trip() {
     let s = t.shelf();
     let mut v = item();
     v["title"] = json!("長い題".repeat(4096));
-    v["origin"] = json!({"tool":"元","unknown":42});
+    v["origin"] = json!("notion:取り込み元");
+    v["cameFrom"] = json!({"tool":"元","unknown":42});
     s.snapshot(&t.refs(), ID, v.clone(), None).unwrap();
     v["id"] = json!(ID);
     v["version"] = json!(1);
@@ -81,12 +82,16 @@ fn round_trip() {
     };
     s.snapshot(&t.refs(), B, v, Some(&origin)).unwrap();
     assert_eq!(
-        s.info(B).unwrap()["origin"],
+        s.info(B).unwrap()["cameFrom"],
         json!({"tool":"別","work":"番号"})
     );
     t.seed();
     s.add(&t.refs(), ID, C, Some(&origin)).unwrap();
-    assert_eq!(s.info(C).unwrap()["origin"], s.info(B).unwrap()["origin"]);
+    assert_eq!(
+        s.info(C).unwrap()["cameFrom"],
+        s.info(B).unwrap()["cameFrom"]
+    );
+    assert_eq!(s.info(B).unwrap()["origin"], "notion:取り込み元");
 }
 #[test]
 fn failures() {

@@ -269,7 +269,8 @@ impl Origin {
                 origin[k] = json!(s)
             }
         }
-        v["origin"] = origin;
+        // 資料には、取り込み元を書いた文字列の origin がすでにある。別の名前にする。
+        v["cameFrom"] = origin;
     }
 }
 /// 本文とメモを除いた一件。
@@ -658,7 +659,7 @@ pub fn transfer_with(
     let clip = req["clip"] == true;
     let from = if clip { clips } else { root };
     let shelf = || Shelf::open(clips, tool);
-    let origin = || req.get("origin").map(Origin::parse).transpose();
+    let origin = || req.get("cameFrom").map(Origin::parse).transpose();
     match req["op"].as_str() {
         Some("snapshot") => {
             let item = req["item"].clone();
