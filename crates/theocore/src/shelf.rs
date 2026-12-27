@@ -342,6 +342,7 @@ impl Shelf {
             Err(Error::Missing(_)) => return Ok(out),
             r => r?,
         }
+        let mut found = vec![];
         for entry in fs::read_dir(&self.dir).at(&self.dir)? {
             let entry = entry.at(&self.dir)?;
             let name = entry.file_name();
@@ -353,14 +354,34 @@ impl Shelf {
             if !valid(id) {
                 continue;
             }
-            let removed = hidden.is_some();
-            match entry_info(&entry.path(), id, true) {
-                Ok(v) => out.items.push(Item::new(id, removed, &v)),
-                Err(reason) => out.unreadable.push(Unreadable {
-                    id: id.into(),
+            found.push((id.to_owned(), hidden.is_some(), entry.path()));
+        }
+        let read = |(id, removed, path): &(String, bool, PathBuf)| {
+            let (id, removed) = (id.clone(), *removed);
+            match entry_info(path, &id, true) {
+                Ok(v) => Ok(Item::new(&id, removed, &v)),
+                Err(reason) => Err(Unreadable {
+                    id,
                     removed,
                     reason,
                 }),
+            }
+        };
+        // 時間のほとんどは一件ごとにファイルを開く待ちなので、並べて読む。
+        let each = found.len().div_ceil(8).max(16);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = found
+                .chunks(each)
+                .map(|part| scope.spawn(move || part.iter().map(read).collect::<Vec<_>>()))
+                .collect();
+            jobs.into_iter()
+                .flat_map(|job| job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect()
+        });
+        for result in results {
+            match result {
+                Ok(item) => out.items.push(item),
+                Err(bad) => out.unreadable.push(bad),
             }
         }
         Ok(out)

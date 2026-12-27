@@ -26,7 +26,7 @@ fn shelf_measure() {
     let t = Temp::new("list");
     let s = Shelf::open(&t.0, "測定").unwrap();
     let nodes: Vec<_> = (0..200)
-        .map(|n| json!({"id":n.to_string(),"text":"カードの本文","type":"card"}))
+        .map(|n| json!({"id":n.to_string(),"text":"カードの本文".repeat(8),"type":"card"}))
         .collect();
     let item =
         json!({"title":"構造","snapshot":{"format":"theo-structure","version":1,"nodes":nodes}});
@@ -84,6 +84,15 @@ fn video_3gb() {
         serde_json::to_vec(&json!({"id":id,"version":1,"ext":"mp4","size":size})).unwrap(),
     )
     .unwrap();
+    // 同じ量をただ書くだけの時間と比べる。
+    let start = Instant::now();
+    let mut plain = fs::File::create_new(t.0.join("plain")).unwrap();
+    let block = vec![1; 1 << 20];
+    for _ in 0..size >> 20 {
+        plain.write_all(&block).unwrap();
+    }
+    plain.sync_all().unwrap();
+    eprintln!("ただ書くだけ {:?}", start.elapsed());
     let start = Instant::now();
     s.add(&t.0, id, id, None).unwrap();
     eprintln!("3GB {:?}", start.elapsed());

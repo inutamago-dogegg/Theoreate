@@ -383,9 +383,8 @@ fn links() {
     fs::create_dir(&s.dir).unwrap();
     let dest = t.refs();
     fs::create_dir(&dest).unwrap();
-    let link = s.dir.join(ID);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&dest, &link).unwrap();
+    std::os::unix::fs::symlink(&dest, s.dir.join(ID)).unwrap();
     #[cfg(windows)]
     {
         let status = Command::new("cmd")

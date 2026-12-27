@@ -127,6 +127,21 @@ pub fn finish(root: &Path, req: &Value) -> Result<Vec<u8>> {
     tests::interrupt(root, "published");
     Ok(b"{}".to_vec())
 }
+/// 大きな動画も短い時間で写せるように、まとめて読み書きする。
+fn pour(src: &mut fs::File, dest: &mut fs::File) -> io::Result<u64> {
+    let mut block = vec![0; 1024 * 1024];
+    let mut total = 0;
+    loop {
+        let n = match src.read(&mut block) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        dest.write_all(&block[..n])?;
+        total += n as u64;
+    }
+}
 pub(super) fn copy(
     from: &Path,
     to: &Path,
@@ -162,7 +177,7 @@ pub(super) fn copy(
         };
         #[cfg(not(test))]
         let first = 0;
-        if info["size"] != first + io::copy(&mut src, &mut dest).at(&path)? {
+        if info["size"] != first + pour(&mut src, &mut dest).at(&path)? {
             return Err(Error::Corrupt(path));
         }
         dest.sync_all().at(&path)?;
