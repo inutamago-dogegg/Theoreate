@@ -171,6 +171,7 @@ mod tests {
         let start = Instant::now();
         assert!(swap().is_err());
         assert!(start.elapsed() < Duration::from_millis(400));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "後");
         fs::set_permissions(&file, original).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }

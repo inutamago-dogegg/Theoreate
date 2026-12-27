@@ -171,7 +171,10 @@ fn refused_replacement_keeps_everything() {
             e.point.unwrap();
             r.read(&e.id, None).unwrap();
         }
-        assert_eq!(&r.read(&last, None).unwrap(), s.raw());
+        // 視点は時点に入らない。
+        let mut now = s.raw().clone();
+        now.remove(&view());
+        assert_eq!(r.read(&last, None).unwrap(), now, "{name}");
         let seen = s.stamp();
         h.restore(&mut s, &seen, &first).unwrap();
         assert_eq!(s.raw(), &data(false), "{name}");
