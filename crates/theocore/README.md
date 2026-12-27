@@ -34,3 +34,7 @@ cargo clippy -p theocore --all-features --all-targets -- -D warnings
 ## 約束と、ファイルの形
 
 Theoreateリポジトリの `docs/` にあります。全体は `Theocore-Build.md`、部品ごとの約束とファイルの形は `tasks/theocore-*.md` です。
+
+## ライセンス
+
+読むために公開しています。オープンソースではありません。全文は [LICENSE](LICENSE) にあり、各ツールへの写しにも付きます。

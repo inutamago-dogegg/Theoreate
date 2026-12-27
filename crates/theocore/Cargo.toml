@@ -3,6 +3,7 @@ name = "theocore"
 version = "0.1.0"
 edition = "2024"
 description = "Theoシリーズの共通部品。使う部品だけをfeatureで選ぶ。"
+license-file = "LICENSE"
 publish = false
 
 [features]
