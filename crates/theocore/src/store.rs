@@ -55,7 +55,8 @@ pub struct Store {
     displaced: Option<Files>,
     #[cfg(any(test, feature = "fault"))]
     step: Option<Box<dyn FnMut(usize) -> io::Result<()> + Send>>,
-    warning: Option<Error>,
+    warnings: std::collections::VecDeque<Error>,
+    warned: BTreeSet<String>,
 }
 impl Store {
     fn empty(root: &Path, layout: Layout) -> Result<Self> {
@@ -76,7 +77,8 @@ impl Store {
             displaced: None,
             #[cfg(any(test, feature = "fault"))]
             step: None,
-            warning: None,
+            warnings: Default::default(),
+            warned: BTreeSet::new(),
         };
         s.name(layout.head)?;
         for d in layout.dirs {
@@ -122,9 +124,23 @@ impl Store {
     pub fn on_step(&mut self, f: impl FnMut(usize) -> io::Result<()> + Send + 'static) {
         self.step = Some(Box::new(f));
     }
+    fn warn(&mut self, error: Error) {
+        if let Error::Corrupt(name) | Error::Newer(name) = &error
+            && !self.warned.insert(name.clone())
+        {
+            return;
+        }
+        // 受け取られないまま保存のたびに断られても、同じ知らせを溜めない。
+        let text = error.to_string();
+        if self.warnings.iter().any(|e| e.to_string() == text) {
+            return;
+        }
+        self.warnings.push_back(error);
+    }
+
     /// 保存とは別に履歴の失敗を受け取る。開いた後の確認で見つかった壊れも、ここから届く。
     pub fn take_warning(&mut self) -> Option<Error> {
-        let warning = self.warning.take();
+        let warning = self.warnings.pop_front();
         #[cfg(feature = "history")]
         let warning = warning.or_else(|| self.history.as_ref()?.take_warning());
         warning
@@ -154,7 +170,7 @@ impl Store {
         if let Some(f) = &mut self.hook {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(raw)));
             if let Err(e) = result.unwrap_or(Err(Error::Stopped)) {
-                self.warning = Some(e);
+                self.warn(e);
             }
         }
     }

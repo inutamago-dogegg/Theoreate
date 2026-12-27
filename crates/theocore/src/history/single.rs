@@ -294,6 +294,8 @@ fn state_and_unknown_branch() {
             state::RequestStatus::Unknown
         );
     }
+    assert!(matches!(h.take_warning(), Some(Error::Corrupt(_))));
+    assert!(h.take_warning().is_none());
     let id = h.branch().unwrap();
     assert!(matches!(
         h.prepare(&raw("編集"), Some(r#"{"format":2}"#), &id),
@@ -466,12 +468,20 @@ fn import_damage_and_newer() {
         fs::write(&path, bytes).unwrap();
         h.open(&raw("今"), None).unwrap();
         h.save(&raw(&i.to_string()), Reason::Auto, None).unwrap();
-        assert!(matches!(
-            h.import(&raw("昔"), 20, Reason::Auto, None, "old"),
-            Err(Error::Corrupt(_))
-        ));
+        assert_eq!(import(&h), id);
+        assert_eq!(h.take_warning().is_some(), i == 0);
         assert_eq!(import(&h), id);
     }
+    fs::write(&path, b"?").unwrap();
+    assert!(matches!(
+        h.import(&raw("別"), 21, Reason::Auto, None, "other"),
+        Err(Error::Corrupt(_))
+    ));
+    let other = h
+        .import(&raw("別"), 21, Reason::Auto, None, "other")
+        .unwrap();
+    assert_ne!(other, id);
+    assert_eq!(import(&h), id);
     let newer = b"theo-history 2 imports unknown\n";
     fs::write(&path, newer).unwrap();
     h.open(&raw("今"), None).unwrap();
@@ -1123,7 +1133,9 @@ fn index_rebuild_and_point_verification() {
     let mut reader = h.reader().unwrap();
     fs::write(h.0.dir.join(format!("{first}.point")), b"?").unwrap();
     assert!(matches!(reader.read(&first, None), Err(Error::Corrupt(_))));
-    assert!(h.save(&raw("三"), Reason::Auto, None).is_err());
+    let third = h.save(&raw("三"), Reason::Auto, None).unwrap();
+    assert_eq!(h.reader().unwrap().read(&third, None).unwrap(), raw("三"));
+    assert!(matches!(h.take_warning(), Some(Error::Corrupt(_))));
     assert!(h.reader().unwrap().list()[0].point.is_err());
 }
 
@@ -1331,6 +1343,105 @@ fn saving_goes_on_during_the_check() {
         history(&dir.0).open(&raw("後"), Some(&text)).unwrap(),
         Choice::Recorded
     );
+}
+
+#[test]
+fn damage_is_separate_from_history_operations() {
+    let dir = Temp::new();
+    let old = history(&dir.0);
+    old.open(&raw("元"), None).unwrap();
+    let branch = old.branch().unwrap();
+    let bad = old.save(&raw("壊"), Reason::Auto, None).unwrap();
+    let good = old.save(&raw("今"), Reason::Auto, None).unwrap();
+    fs::write(old.0.dir.join(format!("{bad}.point")), b"?").unwrap();
+    drop(old);
+
+    let h = History::new(
+        &dir.0.join("history"),
+        |_| false,
+        Options {
+            interval: 0,
+            now: Arc::new(|| 101),
+        },
+    );
+    assert_eq!(h.open(&raw("今"), None).unwrap(), Choice::Matching);
+    assert!(matches!(h.take_warning(), Some(Error::Corrupt(_))));
+    let auto = h.auto(&raw("次")).unwrap();
+    assert_ne!(auto, good);
+    assert_eq!(
+        h.save(&raw("次"), Reason::Named, Some("次".into()))
+            .unwrap(),
+        auto
+    );
+    let imported = import(&h);
+    assert_eq!(import(&h), imported);
+    h.prepare_fork(&raw("次"), None, None, "別".into())
+        .unwrap()
+        .done()
+        .unwrap();
+    let other = h.branch().unwrap();
+    h.prepare_switch(&raw("別"), None, &branch)
+        .unwrap()
+        .unwrap()
+        .done()
+        .unwrap();
+    let p = h.prepare(&raw("次"), None, &good).unwrap();
+    assert_eq!(p.restored.raw, raw("今"));
+    p.done().unwrap();
+    assert!(matches!(
+        h.prepare(&raw("今"), None, &bad),
+        Err(Error::Corrupt(_))
+    ));
+    h.rename_branch(&other, "案".into()).unwrap();
+    h.delete_branch(&other).unwrap();
+    h.undelete_branch(&other).unwrap();
+    h.prune(0).unwrap();
+    assert_eq!(h.last_stamp().unwrap(), Some(stamp(|_| false, &raw("今"))));
+    wait_for_check(&h);
+    assert!(h.take_warning().is_none());
+    drop(h);
+    let next = history(&dir.0);
+    next.open(&raw("今"), None).unwrap();
+    wait_for_check(&next);
+    assert!(matches!(next.take_warning(), Some(Error::Corrupt(_))));
+    assert!(next.take_warning().is_none());
+}
+
+#[test]
+fn later_damage_queues_each_file_once() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    let first = h.branch().unwrap();
+    let second = h.save(&raw("次"), Reason::Auto, None).unwrap();
+    for name in [format!("{first}.point"), format!("{second}.pack")] {
+        fs::write(h.0.dir.join(name), b"?").unwrap();
+        h.reader().unwrap();
+    }
+    h.save(&raw("後"), Reason::Auto, None).unwrap();
+    for suffix in [".point", ".pack"] {
+        assert!(matches!(h.take_warning(), Some(Error::Corrupt(name)) if name.ends_with(suffix)));
+    }
+    assert!(h.take_warning().is_none());
+}
+
+#[test]
+fn own_save_is_kept_after_an_automatic_point() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    let auto = h.save(&raw("今"), Reason::Auto, None).unwrap();
+    let saved = h.save(&raw("今"), Reason::Saved, None).unwrap();
+    assert_ne!(saved, auto);
+    // 続けて押しても、その後の自動の記録でも増えない。
+    assert_eq!(h.save(&raw("今"), Reason::Saved, None).unwrap(), saved);
+    assert_eq!(h.save(&raw("今"), Reason::Auto, None).unwrap(), saved);
+    let list = h.reader().unwrap().list();
+    assert_eq!(list.len(), 3);
+    let point = list[2].point.as_ref().unwrap();
+    assert_eq!(point.reason, Reason::Saved);
+    assert_eq!(serde_json::to_value(point.reason).unwrap(), "saved");
+    assert_eq!(h.reader().unwrap().read(&saved, None).unwrap(), raw("今"));
 }
 
 #[test]

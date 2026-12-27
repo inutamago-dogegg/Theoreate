@@ -150,7 +150,7 @@ fn inventory(dir: &Path) -> Result<BTreeMap<String, (u64, u128)>> {
 pub(super) struct Disk {
     pub catalog: Catalog,
     pub labels: Labels,
-    pub warning: Option<Error>,
+    pub warnings: Vec<(String, Error)>,
     pub newer: Option<String>,
     pub damaged_labels: bool,
     pub broken_parents: BTreeSet<String>,
@@ -197,18 +197,21 @@ impl Disk {
             .max()
             .unwrap_or(0);
         let primary = labels(&dir.join("labels"));
-        let backup = labels(&dir.join("labels.old"));
-        for result in [&primary, &backup] {
-            if let Err(Error::Newer(n)) = result {
-                d.newer = Some(n.clone())
+        let backup = match labels(&dir.join("labels.old")) {
+            Ok(labels) => labels,
+            Err(e) => {
+                d.warn("labels.old", e);
+                None
             }
-        }
+        };
         d.labels = match primary {
             Ok(Some(l)) => l,
             other => {
                 d.damaged_labels = other.is_err();
-                d.warning = other.err();
-                backup.ok().flatten().unwrap_or(Labels {
+                if let Err(e) = other {
+                    d.warn("labels", e);
+                }
+                backup.unwrap_or(Labels {
                     format: 1,
                     ..Labels::default()
                 })
@@ -252,7 +255,7 @@ impl Disk {
                         d.cache.push_back((id.into(), Arc::new(files)));
                     }
                 }
-                Err(e) => d.warn(e),
+                Err(e) => d.warn(name, e),
             }
         }
         for name in inventory.keys().filter(|n| n.ends_with(".point")) {
@@ -261,7 +264,7 @@ impl Disk {
             if unchanged(name) {
                 if old.broken.contains(id) {
                     d.catalog.broken.insert(id.into());
-                    d.warn(Error::Corrupt(name.clone()));
+                    d.warn(name, Error::Corrupt(name.clone()));
                     continue;
                 }
                 if let Some(p) = rows.remove(id)
@@ -288,7 +291,7 @@ impl Disk {
                         Err(e) => e,
                     };
                     d.catalog.broken.insert(id.into());
-                    d.warn(error);
+                    d.warn(name, error);
                 }
             }
         }
@@ -349,11 +352,12 @@ impl Disk {
         Ok(true)
     }
 
-    fn warn(&mut self, e: Error) {
+    fn warn(&mut self, name: &str, e: Error) {
         if let Error::Newer(n) = &e {
             self.newer = Some(n.clone());
+            return;
         }
-        self.warning = Some(e);
+        self.warnings.push((name.into(), e));
     }
 
     pub(super) fn insert(&mut self, p: Point) {

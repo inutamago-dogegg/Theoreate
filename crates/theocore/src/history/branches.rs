@@ -150,6 +150,7 @@ impl Disk {
 
 impl History {
     /// 案の名前を変える。同名も許す。
+    /// 案がない場合や名前を更新できない場合は Err。
     pub fn rename_branch(&self, id: &str, name: String) -> Result<()> {
         let _lock = self.lock()?;
         let mut d = self.load(false)?;
@@ -157,6 +158,7 @@ impl History {
         d.set_branch(&self.0.dir, id, LabelChange::Name(name))
     }
     /// 今の案以外に削除時刻を付ける。
+    /// 現在の案、存在しない案、削除時刻を記録できない場合は Err。
     pub fn delete_branch(&self, id: &str) -> std::result::Result<(), BranchError> {
         let _lock = self.lock()?;
         if self.branch().as_deref() == Some(id) {
@@ -172,6 +174,7 @@ impl History {
         .map_err(Into::into)
     }
     /// 案の削除時刻を外す。
+    /// 案がない場合や削除時刻を外せない場合は Err。
     pub fn undelete_branch(&self, id: &str) -> Result<()> {
         let _lock = self.lock()?;
         let mut d = self.load(false)?;
@@ -179,6 +182,7 @@ impl History {
         d.set_branch(&self.0.dir, id, LabelChange::Deleted(None))
     }
     /// 下書きまたは指定時点から分け、一緒に確定する原文と状態を返す。
+    /// 元の時点や状態を読めない場合や分岐を準備できない場合は Err。
     pub fn prepare_fork(
         &self,
         current: &Files,
@@ -195,6 +199,7 @@ impl History {
         )
     }
     /// 案を移る準備をする。今の案なら確定は不要。
+    /// 移動先に読める時点がない場合や移動を準備できない場合は Err。
     pub fn prepare_switch(
         &self,
         current: &Files,
@@ -214,6 +219,7 @@ impl History {
         .map(Some)
     }
     /// 開いていない案に一時点を足す。結果の文字は時点番号。
+    /// 現在の案、依頼や版の不一致、指定番号以降の破損、記録失敗は Err。
     pub fn add(
         &self,
         text: Option<&str>,

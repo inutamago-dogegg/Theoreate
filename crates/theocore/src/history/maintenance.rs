@@ -36,7 +36,8 @@ fn discard_except<'a>(
         }
         match p.reason {
             Reason::Auto | Reason::Opened => (),
-            Reason::BeforeRestore | Reason::Restored | Reason::BeforeAi if age >= 30 * DAY => (),
+            Reason::BeforeRestore | Reason::Restored | Reason::BeforeAi | Reason::Saved
+                if age >= 30 * DAY => {}
             _ => continue,
         }
         let width = if age < 7 * DAY { HOUR } else { DAY };
@@ -105,6 +106,7 @@ impl Disk {
 
 impl History {
     /// 今の時刻と地域のずれで時点を間引く。親の参照は残す。
+    /// 名前を確認できない場合や間引きを安全に完了できない場合は Err。
     pub fn prune(&self, offset: i32) -> Result<usize> {
         let _lock = self.lock()?;
         let d = self.load(true)?;
@@ -122,7 +124,7 @@ impl History {
         let dir = &self.0.dir;
         let known = imports::read(dir);
         if !matches!(known, Err(Error::Newer(_))) {
-            imports::recover(dir, known, &d.catalog.points)?;
+            imports::recover(self, known, &d.catalog.points)?;
         }
         for id in &ids {
             delete(&self.0.dir, &format!("{id}.point"))?;
@@ -132,6 +134,7 @@ impl History {
     }
 
     /// 半数以上が不要な束を詰め直し、消した束の数を返す。
+    /// 全時点の参照を確認できない場合や束を更新できない場合は Err。
     pub fn compact(&self) -> Result<usize> {
         let _lock = self.lock()?;
         let mut d = self.load(true)?;
@@ -175,11 +178,13 @@ impl History {
     }
 
     /// 残る全時点を調べ、使用中の大きなファイル名を集める。
+    /// 全時点の読み出しや参照の抽出に失敗すると Err。
     pub fn used_blobs(
         &self,
         mut references: impl FnMut(&Files) -> Result<BTreeSet<String>>,
     ) -> Result<BTreeSet<String>> {
-        let mut d = Disk::scan(&self.0.dir, true)?;
+        let mut d = self.0.verification.collect(Disk::scan(&self.0.dir, true)?);
+        d.writable()?;
         d.complete()?;
         let mut names = BTreeSet::new();
         for i in 0..d.catalog.points.len() {

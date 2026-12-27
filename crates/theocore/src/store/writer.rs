@@ -45,7 +45,7 @@ impl Writer {
                 if let Some(history) = store.history.clone()
                     && let Err(e) = history.close(&store)
                 {
-                    store.warning = Some(e);
+                    store.warn(e);
                 }
                 store.take_warning().map_or(Ok(()), Err)
             })

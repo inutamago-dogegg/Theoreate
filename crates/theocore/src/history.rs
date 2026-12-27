@@ -50,6 +50,8 @@ pub enum Reason {
     BeforeAi,
     Branch,
     Added,
+    /// 本人が自分で保存した。
+    Saved,
     #[serde(other)]
     Other,
 }
@@ -220,19 +222,16 @@ impl History {
     }
     fn load(&self, fresh: bool) -> Result<Disk> {
         check_dir(&self.0.dir)?;
-        Disk::scan(&self.0.dir, fresh)
+        let disk = Disk::scan(&self.0.dir, fresh)?;
+        Ok(self.0.verification.collect(disk))
     }
     /// 下書きの印で未完の復元を照合し、開いた時点を残す。
+    /// 履歴のロック、読み込み、記録に失敗すると Err。状態の読み取り失敗は警告に残す。
     pub fn open(&self, raw: &Files, text: Option<&str>) -> Result<Choice> {
         let lock = self.lock()?;
         let mut choice = Choice::First;
         // 読めない記録は呼び出し側が原文を退避できるよう、ここでは書き換えない。
-        self.open_locked(
-            lock,
-            raw,
-            Ok(text.and_then(|v| State::parse(v).ok())),
-            &mut choice,
-        )?;
+        self.open_locked(lock, raw, text.map(State::parse).transpose(), &mut choice)?;
         Ok(choice)
     }
     pub(crate) fn open_locked(
@@ -303,19 +302,18 @@ impl History {
         {
             *self.0.pending.lock().unwrap() = Some(p);
         }
-        let warning = state.err();
+        if let Err(e) = state {
+            self.0.verification.warn("state.json", e);
+        }
         self.record(&mut d, raw, Reason::Opened, None)?;
 
         drop(lock);
-        if d.warning.is_none() {
-            self.0.verification.start(&self.0.dir, snapshot)?;
-        }
-        if let Some(e) = d.warning.or(warning) {
-            return Err(e);
+        if let Err(e) = self.0.verification.start(&self.0.dir, snapshot) {
+            self.0.verification.warn("verification", e);
         }
         Ok(())
     }
-    /// 開いた後の確認で見つかった失敗を一度だけ取り出す。
+    /// 同じ履歴を共有する間、壊れた名前ごとに一度だけ、発見順に一件取り出す。
     pub fn take_warning(&self) -> Option<Error> {
         self.0.verification.take_warning()
     }
@@ -324,6 +322,7 @@ impl History {
         self.0.branch.lock().unwrap().clone()
     }
     /// 記録されている案を照合して依頼の結果を調べる。
+    /// ロックや照合に失敗すると Err。
     pub fn request_status(
         &self,
         text: Option<&str>,
@@ -355,21 +354,20 @@ impl History {
         Ok(status)
     }
     /// 束を展開せず、最新時点の印を読む。索引の破損時は再構築する。
+    /// 履歴を走査できない場合や新版なら Err。
     pub fn last_stamp(&self) -> Result<Option<String>> {
         if local(&self.0.dir)?.is_none() {
             return Ok(None);
         }
-        let d = Disk::scan(&self.0.dir, false)?;
+        let d = self.load(false)?;
         d.writable()?;
-        if let Some(e) = d.warning {
-            return Err(e);
-        }
         Ok(d.catalog
             .points
             .last()
             .map(|p| d.catalog.stamps[&p.id].clone()))
     }
     /// 編集後に間隔を見て自動で記録する。
+    /// ロックや自動記録に失敗すると Err。
     pub fn auto(&self, raw: &Files) -> Result<String> {
         let result = self.auto_inner(raw);
         if matches!(result, Err(Error::Busy(..))) {
@@ -396,6 +394,7 @@ impl History {
     }
 
     /// 間隔によらず今の形を残す。名前があれば時点に付ける。
+    /// ロック、時点や名前の書き込みに失敗すると Err。
     pub fn save(&self, raw: &Files, reason: Reason, name: Option<String>) -> Result<String> {
         self.capture(raw, reason, name, false)
     }
@@ -448,9 +447,6 @@ impl History {
                 if d.rebuilt {
                     d.index(&self.0.dir)?;
                 }
-                if let Some(e) = d.warning {
-                    return Err(e);
-                }
                 *self.0.last.lock().unwrap() = Some(LastRecord {
                     branch: p.branch.clone(),
                     id: p.id.clone(),
@@ -459,11 +455,7 @@ impl History {
                 return Ok(p.id.clone());
             }
         }
-        let id = self.record(&mut d, raw, reason, name)?;
-        if let Some(e) = d.warning {
-            return Err(e);
-        }
-        Ok(id)
+        self.record(&mut d, raw, reason, name)
     }
 
     fn store_pack(&self, d: &mut Disk, id: &str, files: &Files, raw: &Files) -> Result<()> {
@@ -484,6 +476,7 @@ impl History {
         Ok(())
     }
     /// 元の記録の鍵を使い、同じ復旧点を一度だけ取り込む。
+    /// ロック、記録、目印の照合に失敗すると Err。
     pub fn import(
         &self,
         raw: &Files,
@@ -504,12 +497,13 @@ impl History {
         }
         let mut d = self.load(true)?;
         d.writable()?;
-        if let Some(e) = d.warning.take() {
-            return Err(e);
-        }
-        let mut keys = imports::recover(dir, known, &d.catalog.points)?;
+        let uncertain = matches!(known, Err(Error::Corrupt(_)));
+        let mut keys = imports::recover(self, known, &d.catalog.points)?;
         if let Some(id) = keys.get(&hash) {
             return Ok(id.clone());
+        }
+        if uncertain {
+            return Err(Error::Corrupt(dir.join("imports").display().to_string()));
         }
         let source = format!("import:{hash}");
         let branch = self
@@ -603,12 +597,23 @@ impl History {
         let files = hashes(self.0.ephemeral, raw);
         let time = last.map_or(now, |p| now.max(p.time));
         let parent = last.map(|p| p.id.clone());
-        let id = if let Some(p) = last.filter(|p| {
-            // 写しを作った後に壊れていたら、同じ中身でも新しい時点を残す。
+        let mut matching = last.filter(|p| {
             d.catalog.stamps[&p.id] == state::mark(&files)
                 && !d.damaged.contains(&p.id)
-                && d.point(dir, &p.id).is_ok()
-        }) {
+                // 自動の記録の直後でも、本人が保存したことは残す。
+                && (reason != Reason::Saved || p.reason == Reason::Saved)
+        });
+        // 写しを作った後に壊れていたら、同じ中身でも新しい時点を残す。
+        if let Some(p) = matching
+            && let Err(e) = d.point(dir, &p.id)
+        {
+            if matches!(e, Error::Newer(_)) {
+                return Err(e);
+            }
+            self.0.verification.warn(&format!("{}.point", p.id), e);
+            matching = None;
+        }
+        let id = if let Some(p) = matching {
             let id = p.id.clone();
             if reason == Reason::Opened || d.rebuilt {
                 d.index(dir)?
@@ -648,22 +653,28 @@ impl History {
     }
 
     /// 時点の名前を変更する。None なら外す。
+    /// 番号がない場合や名前を更新できない場合は Err。
     pub fn label(&self, id: &str, name: Option<String>) -> Result<()> {
         let _lock = self.lock()?;
         self.load(false)?.label(&self.0.dir, id, name)
     }
 
     /// 別スレッドで使える読み取り用の写しを開く。
+    /// 写しを作れない場合は Err。
     pub fn reader(&self) -> Result<Reader> {
+        let disk = self.0.verification.snapshot(&self.0.dir)?;
+        // 新しい版の時点があっても、読める物は見せる。
+        let disk = self.0.verification.collect(disk);
         Ok(Reader {
             branch: self.branch(),
             dir: self.0.dir.clone(),
             ephemeral: self.0.ephemeral,
-            disk: self.0.verification.snapshot(&self.0.dir)?,
+            disk,
         })
     }
 
     /// 現在の下書きを残す。返した値は確定または破棄までロックを保持する。
+    /// ロック、状態や指定時点の読み込み、復元の準備に失敗すると Err。
     pub fn prepare(&self, current: &Files, text: Option<&str>, id: &str) -> Result<Prepared> {
         let lock = self.lock()?;
         self.prepare_locked(
@@ -834,6 +845,7 @@ pub struct Prepared {
 }
 impl Prepared {
     /// 下書きと案の確定後に、復元後の時点を残す。
+    /// 時点を公開できなければ Err。次の記録で再試行する。
     pub fn done(mut self) -> Result<()> {
         *self.history.0.branch.lock().unwrap() = Some(self.point.branch.clone());
         if let Err(e) = self.history.publish(&mut self.disk, &self.point) {
@@ -877,10 +889,12 @@ impl Reader {
         list
     }
     /// 指定した名前の原文を読む。None なら全部。
+    /// 指定時点や必要な束を読めなければ Err。
     pub fn read(&mut self, id: &str, names: Option<&BTreeSet<String>>) -> Result<Files> {
         self.disk.get(&self.dir, id, names)
     }
     /// 二時点、または時点と現在の原文で異なる名前を返す。
+    /// 比較する時点や必要な束の情報がなければ Err。
     pub fn diff(&self, id: &str, other: Against<'_>) -> Result<BTreeSet<String>> {
         let find = |key: &str| {
             let c = &self.disk.catalog;

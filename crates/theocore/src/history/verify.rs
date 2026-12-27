@@ -3,10 +3,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 #[derive(Default)]
+struct Warnings {
+    seen: BTreeSet<String>,
+    pending: std::collections::VecDeque<Error>,
+}
+
+#[derive(Default)]
 struct State {
     stop: AtomicBool,
     repair: AtomicBool,
-    warning: Mutex<Option<Error>>,
+    warnings: Mutex<Warnings>,
     #[cfg(test)]
     gate: Mutex<()>,
     #[cfg(test)]
@@ -42,7 +48,7 @@ impl Verification {
             thread::Builder::new()
                 .spawn(move || {
                     if let Err(e) = state.verify(&root, &lock, names) {
-                        *state.warning.lock().unwrap() = Some(e);
+                        state.warn("verification", e);
                     }
                 })
                 .at(dir)?,
@@ -51,7 +57,16 @@ impl Verification {
     }
 
     pub(super) fn take_warning(&self) -> Option<Error> {
-        self.state.warning.lock().unwrap().take()
+        self.state.warnings.lock().unwrap().pending.pop_front()
+    }
+
+    pub(super) fn warn(&self, name: &str, error: Error) {
+        self.state.warn(name, error);
+    }
+
+    pub(super) fn collect(&self, mut disk: Disk) -> Disk {
+        self.state.collect(&mut disk);
+        disk
     }
 
     pub(super) fn snapshot(&self, dir: &Path) -> Result<Disk> {
@@ -114,6 +129,19 @@ fn try_lock(path: &Path) -> Result<Option<File>> {
 }
 
 impl State {
+    fn warn(&self, name: &str, error: Error) {
+        let mut warnings = self.warnings.lock().unwrap();
+        if warnings.seen.insert(name.into()) {
+            warnings.pending.push_back(error);
+        }
+    }
+
+    fn collect(&self, disk: &mut Disk) {
+        for (name, error) in disk.warnings.drain(..) {
+            self.warn(&name, error);
+        }
+    }
+
     fn verify(&self, dir: &Path, lock: &Path, names: Vec<String>) -> Result<()> {
         #[cfg(test)]
         drop(self.gate.lock().unwrap());
@@ -151,15 +179,16 @@ impl State {
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
+            self.warn(&name, error);
+            self.collect(&mut disk);
             let repaired = match try_lock(lock)? {
                 Some(_lock) => disk.repair(dir).unwrap_or(false),
                 None => false,
             };
             if !repaired {
                 self.repair.store(true, Ordering::Release);
-                return Err(error);
             }
-            return disk.warning.map_or(Ok(()), Err);
+            return Ok(());
         }
         Ok(())
     }

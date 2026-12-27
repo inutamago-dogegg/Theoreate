@@ -130,12 +130,13 @@ impl Store {
         match self.read_state() {
             Ok(Some(state)) if self.has_branch(&state) => self.branch = BranchStatus::Recorded,
             Err(Error::Newer(_)) => self.branch = BranchStatus::Newer,
-            Err(Error::Corrupt(_)) => {
+            Err(e @ Error::Corrupt(_)) => {
+                self.warn(e);
                 if let Err(e) = self.quarantine() {
-                    self.warning = Some(e);
+                    self.warn(e);
                 }
             }
-            Err(e) => self.warning = Some(e),
+            Err(e) => self.warn(e),
             _ => (),
         }
     }

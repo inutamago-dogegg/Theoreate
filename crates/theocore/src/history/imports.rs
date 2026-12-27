@@ -24,7 +24,7 @@ pub(super) fn write(dir: &Path, keys: &Files) -> Result<()> {
 }
 
 // 公開後に止まった時点も、間引く前に必ず印を残す。
-pub(super) fn recover(dir: &Path, known: Result<Files>, points: &[Point]) -> Result<Files> {
+pub(super) fn recover(history: &History, known: Result<Files>, points: &[Point]) -> Result<Files> {
     let (mut keys, warning) = match known {
         Ok(keys) => (keys, None),
         Err(e @ Error::Corrupt(_)) => (Files::new(), Some(e)),
@@ -43,10 +43,10 @@ pub(super) fn recover(dir: &Path, known: Result<Files>, points: &[Point]) -> Res
         }
     }
     if keys.len() != count || warning.is_some() {
-        write(dir, &keys)?;
+        write(&history.0.dir, &keys)?;
     }
     if let Some(e) = warning {
-        return Err(e);
+        history.0.verification.warn("imports", e);
     }
     Ok(keys)
 }

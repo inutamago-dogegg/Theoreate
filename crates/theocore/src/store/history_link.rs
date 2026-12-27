@@ -3,6 +3,11 @@ use crate::history::{Addition, BranchError, Choice, History, Options, Reason, Re
 impl Store {
     /// 履歴を接続する。記録の失敗は take_warning に残す。
     pub fn history(&mut self, options: Options) -> (History, Choice) {
+        if let Some(previous) = self.history.take() {
+            while let Some(e) = previous.take_warning() {
+                self.warnings.push_back(e);
+            }
+        }
         let root = self.root.clone();
         let layout = self.layout;
         let h = History::with_lock(
@@ -23,7 +28,7 @@ impl Store {
             self.branch = BranchStatus::Unknown
         }
         if let Err(e) = result {
-            self.warning = Some(e)
+            self.warn(e)
         }
         let auto = h.clone();
         self.on_commit(move |raw| auto.auto(raw).map(|_| ()));
@@ -40,27 +45,39 @@ impl History {
     }
 
     /// 閉じる直前の形を残す。
+    /// 接続先が違う場合や記録できない場合は Err。
     pub fn close(&self, s: &Store) -> Result<()> {
         self.check(s)?;
         self.save(s.raw(), Reason::Auto, None).map(|_| ())
     }
     /// 今の形に名前を付ける。
+    /// 接続先が違う場合や時点と名前を記録できない場合は Err。
     pub fn named(&self, s: &Store, name: String) -> Result<String> {
         self.check(s)?;
         self.save(s.raw(), Reason::Named, Some(name))
     }
 
+    /// 本人が自分で保存したことを残す。直前もそうなら、同じ中身では増やさない。
+    /// 接続先が違う場合や記録できない場合は Err。
+    pub fn saved(&self, s: &Store) -> Result<String> {
+        self.check(s)?;
+        self.save(s.raw(), Reason::Saved, None)
+    }
+
     /// AI による変更の直前を残す。
+    /// 接続先が違う場合や記録できない場合は Err。
     pub fn before_ai(&self, s: &Store) -> Result<String> {
         self.check(s)?;
         self.save(s.raw(), Reason::BeforeAi, None)
     }
 
     /// 見ていた印を確かめ、原文と案をまとめて戻す。
+    /// 版の不一致、指定時点の読み込みや作品の確定の失敗は Err。
     pub fn restore(&self, s: &mut Store, seen: &str, id: &str) -> Result<Restored> {
         self.change(s, seen, Target::Restore(id))
     }
     /// 今の形または指定時点から別案を作り、移る。
+    /// 版の不一致、元の読み込みや別案の確定の失敗は Err。
     pub fn fork(
         &self,
         s: &mut Store,
@@ -71,6 +88,7 @@ impl History {
         self.change(s, seen, Target::Fork(from, name))
     }
     /// 案の末尾へ移る。今の案なら書き込まない。
+    /// 版の不一致、移動先の読み込みや作品の確定の失敗は Err。
     pub fn switch(&self, s: &mut Store, seen: &str, id: &str) -> Result<Option<Restored>> {
         self.check(s)?;
         if self.branch().as_deref() == Some(id) {
@@ -79,6 +97,7 @@ impl History {
         self.change(s, seen, Target::Switch(id)).map(Some)
     }
     /// 作品を復旧してから別案の時点と状態の両方を調べる。
+    /// 接続先の不一致、復旧や照合の失敗は Err。
     pub fn store_request_status(
         &self,
         s: &mut Store,
@@ -91,6 +110,7 @@ impl History {
         self.status_locked(s.read_state(), id, time)
     }
     /// 作品を変えず、開いていない案へ一時点を足す。
+    /// 現在の案、依頼や版の不一致、指定番号以降の破損、記録失敗は Err。
     pub fn add_to_branch(
         &self,
         s: &mut Store,
@@ -138,7 +158,7 @@ impl History {
         s.branch = BranchStatus::Recorded;
         s.notify = false;
         if let Err(e) = prepared.done() {
-            s.warning = Some(e)
+            s.warn(e)
         }
         Ok(restored)
     }

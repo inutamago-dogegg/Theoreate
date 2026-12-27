@@ -39,6 +39,7 @@ pub struct Hit {
 
 impl Reader {
     /// 組全体を分け、番号が同じ物どうしを比べる。
+    /// 対象の読み出しや分割に失敗すると Err。
     pub fn object_diff(
         &mut self,
         id: &str,
@@ -76,6 +77,7 @@ impl Reader {
     }
 
     /// 選んだ物だけを過去から取り込む。base は今の編集を始めた時点。
+    /// 対象の読み出し、分割、結合に失敗すると Err。
     pub fn take_objects(
         &mut self,
         source: &str,
@@ -248,6 +250,7 @@ pub enum SearchStep {
 
 impl<F: FnMut(&str) -> bool> Search<'_, F> {
     /// 一時点または一つの中身だけ進める。失敗の後も次へ進める。
+    /// 対象の時点や束を読めなければ Err。
     pub fn advance(&mut self) -> Result<SearchStep> {
         let dir = &self.reader.dir;
         let disk = &self.reader.disk;

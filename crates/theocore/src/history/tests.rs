@@ -30,6 +30,73 @@ fn view() -> String {
 }
 
 #[test]
+fn store_keeps_pending_warnings_until_received() {
+    let (_dir, mut s, h) = setup();
+    s.on_commit(|_| Err(Error::Corrupt("hook".into())));
+    s.save(data(true)).unwrap();
+    let path = h.0.dir.join("labels");
+    fs::write(path, b"?").unwrap();
+    h.reader().unwrap();
+    s.save(data(false)).unwrap();
+    assert!(matches!(s.take_warning(), Some(Error::Corrupt(name)) if name == "hook"));
+    assert!(matches!(s.take_warning(), Some(Error::Corrupt(name)) if name.ends_with("labels")));
+    s.save(data(true)).unwrap();
+    assert!(s.take_warning().is_none());
+    Writer::start(s).unwrap().close().unwrap();
+}
+
+#[test]
+fn store_and_writer_share_history_warnings() {
+    let (dir, mut s, h) = setup();
+    let branch = h.branch().unwrap();
+    s.save(data(true)).unwrap();
+    let bad = h.before_ai(&s).unwrap();
+    s.save(data(false)).unwrap();
+    let good = h.named(&s, "元".into()).unwrap();
+    fs::write(h.0.dir.join(format!("{bad}.point")), b"?").unwrap();
+    drop((s, h));
+
+    let mut s = open(&dir).unwrap();
+    let (h, choice) = s.history(options(&Arc::new(AtomicU64::new(DAY))));
+    assert_eq!(choice, Choice::Matching);
+    assert!(matches!(s.take_warning(), Some(Error::Corrupt(_))));
+    s.save(data(true)).unwrap();
+    let auto = rows(&h).last().unwrap().id.clone();
+    assert_eq!(h.named(&s, "次".into()).unwrap(), auto);
+    let imported = h
+        .import(&data(false), 1, Reason::Auto, None, "old")
+        .unwrap();
+    assert_eq!(
+        h.import(&data(false), 1, Reason::Auto, None, "old")
+            .unwrap(),
+        imported
+    );
+    let seen = s.stamp();
+    h.fork(&mut s, &seen, None, "別".into()).unwrap();
+    h.switch(&mut s, &seen, &branch).unwrap().unwrap();
+    assert!(matches!(
+        h.restore(&mut s, &seen, &bad),
+        Err(Error::Corrupt(_))
+    ));
+    h.restore(&mut s, &seen, &good).unwrap();
+    assert_eq!(s.raw(), &data(false));
+    assert!(s.take_warning().is_none());
+    Writer::start(s).unwrap().close().unwrap();
+    drop(h);
+
+    let mut s = open(&dir).unwrap();
+    let (h, _) = s.history(Options::default());
+    fs::write(h.0.dir.join(format!("{auto}.point")), b"?").unwrap();
+    h.before_ai(&s).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(s.take_warning(), Some(Error::Corrupt(_))));
+    }
+    assert!(s.take_warning().is_none());
+    assert!(h.take_warning().is_none());
+    Writer::start(s).unwrap().close().unwrap();
+}
+
+#[test]
 fn later_damage_reaches_the_store() {
     let (dir, s, h) = setup();
     let id = h.named(&s, "先".into()).unwrap();
