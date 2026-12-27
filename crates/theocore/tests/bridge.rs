@@ -172,6 +172,57 @@ fn concurrent() {
         assert_eq!(second["base"], "1");
     }
 }
+/// 二本目が、実行中、確定の直後、持ち主の入れ替わりのどこで届いても、一度だけ適用し同じ結果を返す。
+#[test]
+fn handover() {
+    let mut bad = Vec::new();
+    for round in 0..40u64 {
+        let w = Work::new(false);
+        let hold = w.path.join("hold");
+        fs::write(&hold, []).unwrap();
+        let input = w.change().to_string();
+        let run = || {
+            w.cmd("edit")
+                .args(["--json", &input])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let first = run();
+        let start = Instant::now();
+        while w.status()["status"] != "running" {
+            assert!(start.elapsed() < Duration::from_secs(30));
+        }
+        // 前半は二本目を先に、後半は確定を先にする。
+        let (second, gap) = if round < 20 {
+            let second = run();
+            std::thread::sleep(Duration::from_millis(round * 5));
+            fs::remove_file(&hold).unwrap();
+            (second, -(round as i64 * 5))
+        } else {
+            fs::remove_file(&hold).unwrap();
+            std::thread::sleep(Duration::from_millis((round - 20) * 5));
+            (run(), (round as i64 - 20) * 5)
+        };
+        let first = first.wait_with_output().unwrap();
+        let second = second.wait_with_output().unwrap();
+        let state: Value =
+            serde_json::from_slice(&fs::read(w.path.join("bridge-mock.json")).unwrap()).unwrap();
+        // 二重の適用は、返事の違いより先に調べる。
+        assert_eq!(state["revision"], 1, "{gap}ms 二重に適用した");
+        assert_eq!(state["data"]["text"], "雪", "{gap}ms 二重に適用した");
+        if !first.status.success() || first.stdout != second.stdout {
+            bad.push(format!(
+                "{gap}ms 一本目 {:?} {} 二本目 {:?} {}",
+                first.status.code(),
+                String::from_utf8_lossy(&first.stdout).trim(),
+                second.status.code(),
+                String::from_utf8_lossy(&second.stdout).trim()
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "40回中{}回\n{}", bad.len(), bad.join("\n"));
+}
 fn exchange(w: &Work, lines: Vec<Value>) -> Vec<Value> {
     exchange_with(w.cmd("mcp").arg("--slow"), lines)
 }
