@@ -14,6 +14,9 @@ mod stage;
 pub mod stream;
 #[cfg(test)]
 mod tests;
+mod update;
+#[cfg(test)]
+pub(crate) mod update_tests;
 
 type Result<T> = std::result::Result<T, Error>;
 const LIMIT: usize = 8 * 1024 * 1024;
@@ -21,6 +24,10 @@ const LIMIT: usize = 8 * 1024 * 1024;
 /// 棚の操作ができなかった理由。本文や題は含めない。
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
+    /// 読んだ後に情報が変わった。
+    Changed(PathBuf),
+    /// ほかの書き込みが終わらなかった。
+    Busy(PathBuf),
     Unfinished(PathBuf),
     Exists(PathBuf),
     Missing(PathBuf),
@@ -52,6 +59,8 @@ impl Error {
     fn reason(&self) -> &'static str {
         match self {
             Self::Unfinished(_) => "Unfinished",
+            Self::Changed(_) => "Changed",
+            Self::Busy(_) => "Busy",
             Self::Exists(_) => "Exists",
             Self::Missing(_) => "Missing",
             Self::Corrupt(_) => "Corrupt",
@@ -73,6 +82,8 @@ impl From<Error> for io::Error {
         use io::ErrorKind;
         match e {
             Error::Missing(_) => ErrorKind::NotFound,
+            Error::Changed(_) => ErrorKind::InvalidData,
+            Error::Busy(_) => ErrorKind::WouldBlock,
             Error::Full(_) => ErrorKind::StorageFull,
             Error::Denied(_) => ErrorKind::PermissionDenied,
             Error::Cancelled => ErrorKind::Interrupted,
@@ -179,6 +190,8 @@ fn original(ext: &str) -> Result<String> {
             | "jpg"
             | "jpeg"
             | "webp"
+            | "gif"
+            | "mov"
             | "pdf"
             | "mp4"
             | "webm"
@@ -195,6 +208,9 @@ fn metadata(root: &Path, id: &str, clip: bool) -> Result<Value> {
     entry_info(&root.join(id), id, clip)
 }
 fn entry_info(folder: &Path, id: &str, clip: bool) -> Result<Value> {
+    Ok(read_entry(folder, id, clip)?.0)
+}
+fn read_entry(folder: &Path, id: &str, clip: bool) -> Result<(Value, Vec<u8>)> {
     safe(folder)?;
     let path = folder.join(names(clip));
     safe(&path)?;
@@ -217,7 +233,7 @@ fn entry_info(folder: &Path, id: &str, clip: bool) -> Result<Value> {
     if info["version"] != 1 || info["id"] != id {
         return Err(Error::Corrupt(path));
     }
-    Ok(info)
+    Ok((info, bytes))
 }
 fn newer(v: &Value) -> bool {
     v["version"].as_u64().is_some_and(|n| n >= 2)
@@ -590,8 +606,7 @@ impl Shelf {
         self.move_item(id, false)
     }
     fn move_item(&self, id: &str, hide: bool) -> Result<()> {
-        check(valid(id))?;
-        safe(&self.dir)?;
+        let _lock = self.lock(id)?;
         let visible = self.dir.join(id);
         let hidden = self.dir.join(format!(".{id}.removed"));
         let (from, to) = if hide {
@@ -689,6 +704,15 @@ pub fn transfer_with(
         }
         Some("read") => return Ok(load(from, id, clip)?.1),
         Some("info") => return encode(&metadata(from, id, clip)?),
+        Some("inspect") => {
+            let (info, mark) = shelf()?.inspect(id)?;
+            return encode(&json!({"info":info,"mark":mark}));
+        }
+        Some("update") => {
+            let seen = req["seen"].as_str().ok_or(Error::Invalid)?;
+            let mark = shelf()?.update(id, seen, req["info"].clone())?;
+            return encode(&json!({"mark":mark}));
+        }
         Some("copy") if clip => shelf()?.copy_with(root, id, new, progress)?,
         Some("copy") => shelf()?.add_with(root, id, new, origin()?.as_ref(), progress)?,
         Some("hide") => shelf()?.hide(id)?,

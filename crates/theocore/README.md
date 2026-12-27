@@ -23,6 +23,12 @@ theocore = { path = "crates/theocore", features = ["store", "works"] }
 
 各ツールは、`crates/theocore/` に写しを置いて使います。写しは、リポジトリの一番上で `tools/theocore-copy` を使って作ります。元のcommitと全ファイルの照合値が `ORIGIN.json` に入り、書き換えると `cargo test -p theocore` が落ちます。**直しは必ず元(Theoreateリポジトリの `crates/theocore/`)に入れ、写し直してください。**
 
+### 棚の一件を直す
+
+`Shelf::inspect(id)` で情報と印を受け取り、情報を編集して `update(id, seen, info)` に全文を渡します。成功時は次の印が返ります。`Changed` なら読み直して変更を合わせ、`Busy` なら時間を置いて再試行します。別のパソコンや、一時フォルダの場所が違うツールどうしでは同時更新を防げません。
+
+GIFとMOVも分割転送して棚と作品の間で写せます。これらを知らない版でも一覧には出ますが、原文を開けません。
+
 ## 試験
 
 ```
