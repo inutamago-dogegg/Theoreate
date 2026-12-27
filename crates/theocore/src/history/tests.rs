@@ -79,7 +79,10 @@ fn store_and_writer_share_history_warnings() {
         Err(Error::Corrupt(_))
     ));
     h.restore(&mut s, &seen, &good).unwrap();
-    assert_eq!(s.raw(), &data(false));
+    // 視点は履歴に入らず、今のまま残る。
+    let mut restored = data(false);
+    restored.insert(view(), "後".into());
+    assert_eq!(s.raw(), &restored);
     assert!(s.take_warning().is_none());
     Writer::start(s).unwrap().close().unwrap();
     drop(h);

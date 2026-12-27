@@ -11,6 +11,7 @@ mod name;
     feature = "store",
     feature = "works"
 ))]
+#[cfg_attr(not(any(feature = "store", feature = "history")), allow(dead_code))]
 mod patient;
 #[cfg(any(feature = "store", feature = "history", feature = "bridge"))]
 #[cfg_attr(not(any(feature = "store", feature = "history")), allow(dead_code))]
