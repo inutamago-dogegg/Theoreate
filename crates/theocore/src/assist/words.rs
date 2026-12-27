@@ -66,7 +66,7 @@ impl Failure {
             ),
             Self::Interrupted => ("返事が途中で切れました。", retry),
             Self::InvalidReply => ("使える返事が届きませんでした。", retry),
-            Self::Isolation => (
+            Self::Isolation { .. } => (
                 "ほかの道具を外せませんでした。",
                 "Codexの道具の設定を確認してください。",
             ),
