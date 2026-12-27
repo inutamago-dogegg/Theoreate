@@ -85,6 +85,9 @@ fn ask(c: &Arc<Codex>, r: Request, cancel: bool) -> (String, String) {
             Event::Finished => "Finished",
         };
         if kinds.last() != Some(&kind) {
+            if kind == "Accepted" {
+                eprintln!("受け付けまで {:?}", began.elapsed());
+            }
             kinds.push(kind)
         }
         if matches!(e, Event::Finished | Event::Cancelled | Event::Failed(_)) {
@@ -164,4 +167,33 @@ fn real_codex() {
     if let Err(e) = outcome {
         std::panic::resume_unwind(e)
     }
+}
+/// 最初の接続、二回目の新しい接続、先につないだ後、使い回しの時間を一回ずつ測る。
+#[test]
+#[ignore]
+fn real_codex_times() {
+    let dir = env::temp_dir().join(format!("assist-times-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = Settings::new("assist-test".into(), dir.clone());
+    s.effort = Some("low".into());
+    let c = Arc::new(Codex::new(s));
+    for label in ["最初", "二回目の新しい接続", "先につないだ後", "使い回し"]
+    {
+        if label != "使い回し" {
+            c.shutdown();
+        }
+        if label == "先につないだ後" {
+            let start = Instant::now();
+            c.prepare(false, &|| false).unwrap();
+            eprintln!("先につなぐ {:?}", start.elapsed());
+        }
+        eprintln!("{label}");
+        let r = Request {
+            prompt: "2+3 の答えを数字だけで書いてください。".into(),
+            ..Default::default()
+        };
+        assert_eq!(ask(&c, r, false).1.trim(), "5");
+    }
+    c.shutdown();
+    fs::remove_dir_all(dir).unwrap();
 }

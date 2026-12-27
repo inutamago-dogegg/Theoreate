@@ -37,3 +37,4 @@ feature `assist`。`assist::Codex` が `Provider` を実装する。
 - 実行場所・版・認証は Missing、Outdated、Login。上限は Limit(戻る Unix 秒が不明なら None)。通信・時間切れ・途中終了は Offline、Timeout、Interrupted。設定・作業場所・返事の形は Settings、Storage、InvalidReply。Isolation の直前に Blocked を一度だけ送り、記録には残さない。sent は送信後に気づいたかを表す。
 - Windows では、子を生まれた時からジョブに入れ、標準入出力だけを渡す。親がどの時点で落ちても子は残らない。Unix で別のプロセスグループへ離れた子は監視の対象外。
 - 試験は偽の Codex で行う。本物の Codex での確かめ(`tests/assist_real.rs`)は手動で流す。2026-12-27 に Windows で、形を決めた短い返事と控え、調べもの、取りやめ、会話の続きを一回ずつ確かめた。取りやめは0.3秒以内に終わり、子は残らず、利用者の `config.toml` は変わらなかった。Linux と macOS では、本物をまだ確かめていない。
+- 依頼を受け付けるまでの時間。本物の Codex は 2026-12-27 に Windows の開発用のビルドで1回ずつ測った値で、ほかの処理で混んだパソコンなので目安。最初の接続 8.4秒、版と形を覚えた後の新しい接続 7.1秒、`prepare`(5.9秒)の後の依頼 1.5秒、使い回し 1.3秒。偽の Codex では、同じ種類の GitHub の Windows で別の実行として比べ、三つを同時に始める前が 155〜166ミリ秒、後が 44〜52ミリ秒(各10回)。測り直すには `tests/assist_real.rs` の `real_codex_times` を手動で流す。
