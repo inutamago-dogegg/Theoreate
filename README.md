@@ -7,7 +7,7 @@
 ## 今の状態
 
 - **Theoreate(ハブ)**　要件と設計だけです。製品のアプリと配布版は、まだありません。つなぐツールが二つ動いてから作り始めます
-- **Theocore(共通の部品)**　作品の保存、作品の一覧、履歴、CLIとMCPからの操作、資料の棚、AIへの依頼を、[Rustの部品](crates/theocore/README.md)として開発中です。履歴はTheorenoneで使っています
+- **Theocore(共通の部品)**　作品の保存、作品の一覧、履歴、CLIとMCPからの操作、資料の棚、AIへの依頼、操作の一覧とキー設定を、[Rustの部品](crates/theocore/README.md)として開発中です。履歴はTheorenoneで使っています
 
 順番は [シリーズの開発計画](docs/Series-Plan.md) にあります。
 

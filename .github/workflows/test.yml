@@ -35,17 +35,18 @@ jobs:
       - run: cargo fmt --all --check
       - name: clippy(全部と、部品ごと)
         run: |
-          for f in --all-features "--features store" "--features works" "--features history" "--features bridge" "--features shelf" "--features assist"; do
+          for f in --all-features "--features store" "--features works" "--features history" "--features bridge" "--features shelf" "--features assist" "--features keys"; do
             echo "== $f"
             cargo clippy -p theocore $f --all-targets --locked -- -D warnings
           done
+      - run: node --test crates/theocore/js/keys.test.mjs
       - name: 全部の試験
         run: cargo test --workspace --all-features --locked --no-fail-fast
       - name: 部品ごとの試験
         if: ${{ !cancelled() }}
         run: |
           failed=0
-          for f in store works history bridge shelf assist; do
+          for f in store works history bridge shelf assist keys; do
             echo "== $f"
             cargo test -p theocore --features $f --locked --no-fail-fast || failed=1
           done
