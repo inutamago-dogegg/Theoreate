@@ -191,11 +191,7 @@ impl Listener {
         socket
             .set_nonblocking(true)
             .map_err(|_| Error::Disconnected)?;
-        Ok(Self {
-            socket,
-            path,
-            lock,
-        })
+        Ok(Self { socket, path, lock })
     }
     pub(super) fn accept(&mut self, stop: &Stop) -> Option<Stream> {
         loop {
