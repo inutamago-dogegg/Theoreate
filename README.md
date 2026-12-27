@@ -7,7 +7,7 @@
 ## 今の状態
 
 - **Theoreate(ハブ)**　要件と設計だけです。製品のアプリと配布版は、まだありません。つなぐツールが二つ動いてから作り始めます
-- **Theocore(共通の部品)**　作品の保存、履歴などをRustの部品として開発中です
+- **Theocore(共通の部品)**　作品の保存、作品の一覧、履歴、CLIとMCPからの操作、資料の棚、AIへの依頼を、[Rustの部品](crates/theocore/README.md)として開発中です。履歴はTheorenoneで使っています
 
 順番は [シリーズの開発計画](docs/Series-Plan.md) にあります。
 
@@ -31,13 +31,15 @@
 
 ## 開発
 
+部品を直したら、Rustで `cargo test -p theocore --all-features` を動かします。プルリクエストでは、GitHubがLinux、Windows、Macで試験します。各ツールは部品の写しを持つので、直しはここの `crates/theocore/` に入れ、`tools/theocore-copy` で写し直します。
+
 文書を変えたら、Node.jsで `node tools/check-docs.mjs` を動かし、リンク切れなどを確かめます。各リポジトリの `.claude/skills/` と `tools/check-docs.mjs` は、ここにあるものが元です。
 
 ## 文書
 
 - [シリーズの開発計画](docs/Series-Plan.md)、[変更の記録](CHANGELOG.md)
 - Theoreate　[要件](docs/Theoreate-Requirements.md)、[設計](docs/Theoreate-Architecture.md)、[中核の設計](docs/Theoreate-Core.md)
-- Theocore　[仕様](docs/Theocore.md)、[各ツールとの分担](docs/Theocore-Review.md)、[準備の状況](docs/Theocore-Readiness.md)、[共通の操作](docs/Theocore-UX.md)
+- Theocore　[部品の説明](crates/theocore/README.md)、[作る計画](docs/Theocore-Build.md)、[仕様](docs/Theocore.md)、[各ツールとの分担](docs/Theocore-Review.md)、[準備の状況](docs/Theocore-Readiness.md)、[共通の操作](docs/Theocore-UX.md)
 - 画面の研究　[UIの研究と定番の調査](docs/UI-Research.md)、`docs/ui-audit/` の各ツールの点検
 
 不具合の報告と要望は [Issues](https://github.com/inutamago-dogegg/theoreate/issues) へどうぞ。プルリクエストは受け付けていません。詳しくは [参加について](CONTRIBUTING.md) と [安全上の問題の知らせ方](SECURITY.md) にあります。

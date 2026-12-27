@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/theocore", "tools/theocore-copy"]
+resolver = "3"

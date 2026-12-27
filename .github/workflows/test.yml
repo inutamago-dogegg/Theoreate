@@ -1,0 +1,56 @@
+name: Theocoreの試験
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "tools/theocore-copy/**"
+      - "Cargo.*"
+      - ".github/workflows/test.yml"
+
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - run: rustc -V
+      - run: cargo fmt --all --check
+      - name: clippy(全部と、部品ごと)
+        run: |
+          for f in --all-features "--features store" "--features works" "--features history" "--features bridge" "--features shelf" "--features assist"; do
+            echo "== $f"
+            cargo clippy -p theocore $f --all-targets --locked -- -D warnings
+          done
+      - name: 全部の試験
+        run: cargo test --workspace --all-features --locked --no-fail-fast
+      - name: 部品ごとの試験
+        if: ${{ !cancelled() }}
+        run: |
+          failed=0
+          for f in store works history bridge shelf assist; do
+            echo "== $f"
+            cargo test -p theocore --features $f --locked --no-fail-fast || failed=1
+          done
+          exit $failed
+      - name: 実際のごみ箱へ入れて戻す試験
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p theocore --features works --locked --lib works:: -- --ignored --test-threads=1
