@@ -260,7 +260,8 @@ impl Store {
         check: impl FnOnce(&mut Files, Option<&[u8]>) -> Result<Vec<String>>,
     ) -> Result<PathBuf> {
         let mut s = Self::empty(root, layout)?;
-        let _lock = s.lock()?;
+        // 人が押した操作なので、ほかの窓の保存を1秒ほど待つ。
+        let _lock = s.recover_locked(s.acquire_with_retries(100)?)?;
         let (mut prev, state) = s
             .backup_parts()?
             .ok_or_else(|| Error::Corrupt(s.previous_name()))?;

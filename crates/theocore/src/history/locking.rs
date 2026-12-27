@@ -9,12 +9,13 @@ fn busy(path: &Path) -> Error {
 }
 
 impl History {
-    /// ほかの窓が書いている間、`limit` までロックを待つ。
+    /// ほかの窓が書いている間、`limit` までロックを待つ。自分の復元の準備中なら、待たずに返す。
     #[cfg(feature = "store")]
     pub(crate) fn lock_within(&self, limit: Duration) -> Result<File> {
+        self.check_busy()?;
         let start = Instant::now();
         loop {
-            match self.lock() {
+            match (self.0.lock)() {
                 Err(Error::Busy(..)) if start.elapsed() < limit => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
