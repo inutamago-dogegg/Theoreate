@@ -50,6 +50,10 @@ jobs:
             cargo test -p theocore --features $f --locked --no-fail-fast || failed=1
           done
           exit $failed
+      - name: AIの起動を20回繰り返し、接続の時間を測る
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: |
+          cargo test -p theocore --features assist --locked --lib assist::codex::tests:: -- --ignored --nocapture --test-threads=1
       - name: 実際のごみ箱へ入れて戻す試験
         if: ${{ !cancelled() }}
         run: |
