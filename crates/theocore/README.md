@@ -39,7 +39,7 @@ GIFとMOVも分割転送して棚と作品の間で写せます。これらを�
 
 ### 連番の画像を一件として扱う
 
-一枚目は今までの原文のまま、残りを `frames/` に置き、順番と各枚の時間を情報の `frames` に書きます。`Shelf::frames` で枚数と欠けた枚、`Shelf::frame` で一枚を開きます。後ろの枚が欠けていても、一枚目は開けます。名前の決まり、上限、前の版との約束は [棚の形](../../docs/tasks/theocore-5-shelf-format.md) にあります。
+一枚目は今までの原文のまま、残りを `frames/` に置き、順番と各枚の時間を情報の `frames` に書きます。`Shelf::frames` で枚数と欠けた枚、`Shelf::frame` で一枚を開きます。後ろの枚が欠けていても、一枚目は開けます。名前の決まり、上限、前の版との約束は [棚の形](https://github.com/inutamago-dogegg/theoreate/blob/main/docs/tasks/theocore-5-shelf-format.md) にあります。
 
 ## 試験
 
