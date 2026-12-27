@@ -184,6 +184,63 @@ fn refused_replacement_keeps_everything() {
     }
 }
 
+/// 前の物を退かした直後に落ちた形でも、写しと名前を失わない。
+#[test]
+fn a_stop_between_the_two_names_keeps_the_history() {
+    for name in ["index", "labels"] {
+        let (dir, mut s, h) = setup();
+        let first = h.named(&s, "先".into()).unwrap();
+        s.save(data(true)).unwrap();
+        let second = h.named(&s, "後".into()).unwrap();
+        let path = h.0.dir.join(name);
+        if name == "labels" {
+            // 控えは、退かす前に今の中身で書き終わっている。
+            fs::copy(&path, h.0.dir.join("labels.old")).unwrap();
+        }
+        fs::rename(&path, h.0.dir.join(format!("{name}~RF12ab34.TMP"))).unwrap();
+        drop((s, h));
+
+        let mut s = open(&dir).unwrap();
+        let (h, choice) = s.history(Options::default());
+        assert_eq!(choice, Choice::Matching, "{name}");
+        assert!(s.take_warning().is_none(), "{name}");
+        let names: Vec<_> = rows(&h).into_iter().filter_map(|p| p.label).collect();
+        assert_eq!(names, ["先", "後"], "{name}");
+        h.label(&second, Some("次".into())).unwrap();
+        assert_eq!(rows(&h).last().unwrap().label.as_deref(), Some("次"));
+        let seen = s.stamp();
+        h.restore(&mut s, &seen, &first).unwrap();
+        assert_eq!(s.raw(), &data(false));
+    }
+}
+
+/// 入れ替えが断られ続けても、保存、名前付け、戻す、分けるが済む。
+#[cfg(windows)]
+#[test]
+fn refused_names_are_put_aside() {
+    let (dir, mut s, h) = setup();
+    let first = h.named(&s, "先".into()).unwrap();
+    crate::patient::REFUSE.set(true);
+    let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s.save(data(true)).unwrap();
+        h.named(&s, "後".into()).unwrap();
+        let seen = s.stamp();
+        h.restore(&mut s, &seen, &first).unwrap();
+        let seen = s.stamp();
+        h.fork(&mut s, &seen, None, "別".into()).unwrap();
+    }));
+    crate::patient::REFUSE.set(false);
+    work.unwrap();
+    assert!(s.take_warning().is_none());
+    let branch = h.branch();
+    drop((s, h));
+    let mut s = open(&dir).unwrap();
+    assert_eq!(s.raw(), &data(false));
+    let (h, choice) = s.history(Options::default());
+    assert_eq!((choice, h.branch()), (Choice::Recorded, branch));
+    assert!(s.take_warning().is_none());
+}
+
 #[test]
 fn raw_restore_and_old_writer() {
     let (dir, mut s, h) = setup();

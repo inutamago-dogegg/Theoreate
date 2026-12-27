@@ -173,6 +173,35 @@ fn locked_settings_are_neither_overwritten_nor_misdiagnosed() {
     assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
 }
 #[test]
+fn settings_survive_a_stop_between_the_two_names() {
+    let tmp = Temp::new();
+    let file = tmp.0.join("settings.json");
+    let extra = |file: &Path| load_settings::<Settings>(file).unwrap().0.extra.len();
+    fs::write(&file, br#"{"recent":[],"zoom":2}"#).unwrap();
+    assert_eq!(extra(&file), 1);
+    keep(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    assert_eq!(extra(&file), 1);
+    // 次に保存できたら控えは消え、設定を消した人には初めの設定が出る。
+    save_settings(&file, &Settings::default()).unwrap();
+    fs::remove_file(&file).unwrap();
+    assert_eq!(extra(&file), 0);
+}
+#[cfg(windows)]
+#[test]
+fn refused_settings_are_put_aside() {
+    let tmp = Temp::new();
+    let file = tmp.0.join("settings.json");
+    fs::write(&file, br#"{"recent":[],"zoom":2}"#).unwrap();
+    patient::REFUSE.set(true);
+    let saved = save_settings(&file, &Settings::default());
+    patient::REFUSE.set(false);
+    saved.unwrap();
+    let (now, _) = load_settings::<Settings>(&file).unwrap();
+    assert!(now.extra.is_empty());
+    assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+}
+#[test]
 fn copy_cleanup_and_exclusions() {
     let tmp = Temp::new();
     let src = tmp.0.join("original");

@@ -94,6 +94,34 @@ fn numbered(s: &mut Store) -> Result<Confirmation> {
     )
 }
 
+/// 前の物を退かした直後に落ちた形。元の名前がなく、退かした物が残る。
+#[test]
+fn a_stop_between_the_two_names_is_recovered() {
+    for name in [
+        "project.json",
+        "graph.json",
+        "cards/1",
+        ".theopuzzle/state.json",
+    ] {
+        let p = Folder::new();
+        let mut s = Store::create(&p, L, data(false)).unwrap();
+        // state.json も置き換える形にする。
+        numbered(&mut s).unwrap();
+        s.save(data(false)).unwrap();
+        drop(s);
+        // 確定した直後で止め、置き換え先の一つを退かす。
+        kill(&p, "save", 3);
+        let file = p.join(name);
+        if file.exists() {
+            fs::rename(&file, file.with_file_name("file~RF12ab34.TMP")).unwrap();
+        }
+        let s = open(&p).unwrap();
+        assert_eq!(s.raw(), &data(true), "{name}");
+        drop(s);
+        assert_eq!(open(&p).unwrap().raw(), &data(true), "{name}");
+    }
+}
+
 #[test]
 fn numbered_recovery() {
     let p = Folder::new();

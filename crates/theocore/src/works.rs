@@ -187,7 +187,12 @@ pub fn load_settings<T: Default + DeserializeOwned>(
 ) -> io::Result<(T, Option<PathBuf>)> {
     let data = match fs::read(file) {
         Ok(d) => d,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((T::default(), None)),
+        // 入れ替えの途中で落ちた時だけ、元の名前がなく控えがある。
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let kept = fs::read(kept(file)).ok();
+            let value = kept.and_then(|d| serde_json::from_slice(&d).ok());
+            return Ok((value.unwrap_or_default(), None));
+        }
         Err(e) => return Err(e),
     };
     if let Ok(v) = serde_json::from_slice(&data) {
@@ -201,6 +206,16 @@ pub fn load_settings<T: Default + DeserializeOwned>(
     }
     Ok((T::default(), Some(backup)))
 }
+fn kept(file: &Path) -> PathBuf {
+    let mut name = file.file_name().unwrap_or_default().to_owned();
+    name.push(".old");
+    file.with_file_name(name)
+}
+fn keep(file: &Path) -> io::Result<()> {
+    let mut f = fs::File::create(kept(file))?;
+    f.write_all(&fs::read(file)?)?;
+    f.sync_all()
+}
 /// 同じフォルダで書き終えてから設定を入れ替える。
 pub fn save_settings<T: Serialize>(file: &Path, value: &T) -> io::Result<()> {
     let bytes =
@@ -210,10 +225,12 @@ pub fn save_settings<T: Serialize>(file: &Path, value: &T) -> io::Result<()> {
     let written = f.write_all(&bytes).and_then(|()| f.sync_all());
     drop(f);
     written
-        .and_then(|()| patient::rename(&tmp, file))
+        .and_then(|()| patient::replace(&tmp, file, || keep(file)))
         .inspect_err(|_| {
             let _ = fs::remove_file(tmp);
         })?;
+    // 後で設定を消した人に、古い設定を返さない。
+    let _ = fs::remove_file(kept(file));
     #[cfg(unix)]
     crate::sync::directory(file.parent().unwrap_or(Path::new("")))?;
     Ok(())

@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::replace_restorable;
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use serde::de::DeserializeOwned;
 use std::collections::VecDeque;
@@ -63,7 +64,12 @@ pub(super) fn put(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
         None
     };
     if old.as_deref() != Some(data) {
-        replace_file(&path, old.as_deref(), data)?
+        // 写しは時点から、名前は labels.old から戻せる。
+        if matches!(name, "index" | "labels" | "labels.old") {
+            replace_restorable(&path, old.as_deref(), data)?
+        } else {
+            replace_file(&path, old.as_deref(), data)?
+        }
     }
     Ok(())
 }

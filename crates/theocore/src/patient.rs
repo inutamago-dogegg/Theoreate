@@ -1,25 +1,106 @@
 //! ほかのプログラムが開いているファイルの入れ替えと削除。
-use std::{fs, io, path::Path};
+use std::{fs, io, path::Path, time::Duration};
+
+// 実際に断られ続けた長さは、最長で約1.2秒だった。
+const REPLACE: Duration = Duration::from_secs(2);
+const REMOVE: Duration = Duration::from_millis(500);
 
 /// 途中で落ちても、前か後のどちらかが必ず元の名前で残る入れ替え。
 ///
 /// Windows の `fs::rename` は、検査や索引のプログラムが入れ替え先を開いていると、
 /// 相手がすべての共有を許していても断られる。名前だけを一度に付け替える呼び方を先に使う。
+/// それでも断られることがあり、その原因は分かっていない。少し待ってやり直し、
+/// だめなら前の形を残して失敗を返す。
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    patient(to, || {
+    patient(to, REPLACE, || once(from, to))
+}
+
+/// 断られた時だけ、前の物を退かしてから置く入れ替え。
+///
+/// 退かした直後に落ちると、元の名前の物がない。記録、写し、控えのどれかから
+/// 必ず戻せる物だけに使う。`before` は退かす直前に呼ぶ。
+pub(crate) fn replace(
+    from: &Path,
+    to: &Path,
+    mut before: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    patient(to, REPLACE, || {
+        let result = once(from, to);
         #[cfg(windows)]
-        if posix(from, to).is_ok() {
-            return Ok(());
+        if let Err(e) = &result
+            && e.raw_os_error() == Some(5)
+            && to
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !m.permissions().readonly())
+        {
+            before()?;
+            if aside(from, to) {
+                return Ok(());
+            }
+            // 退かした所で止まったなら、空いた名前へ置く。
+            if !to.try_exists()? {
+                return once(from, to);
+            }
         }
-        // 対応していない置き場所や長い名前は、標準の方法に任せる。
-        fs::rename(from, to)
+        #[cfg(not(windows))]
+        let _ = &mut before;
+        result
     })
+}
+
+fn once(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(all(test, windows))]
+    if REFUSE.get() && to.try_exists()? {
+        return Err(io::Error::from_raw_os_error(5));
+    }
+    #[cfg(windows)]
+    if posix(from, to).is_ok() {
+        return Ok(());
+    }
+    // 対応していない置き場所や長い名前は、標準の方法に任せる。
+    fs::rename(from, to)
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    /// 今ある名前への入れ替えを、原因の分からない断りと同じ形で断る。
+    pub(crate) static REFUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(windows)]
+fn aside(from: &Path, to: &Path) -> bool {
+    use std::{os::windows::ffi::OsStrExt, ptr::null};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReplaceFileW(
+            replaced: *const u16,
+            replacement: *const u16,
+            backup: *const u16,
+            flags: u32,
+            exclude: *const core::ffi::c_void,
+            reserved: *const core::ffi::c_void,
+        ) -> i32;
+    }
+    const IGNORE_MERGE_ERRORS: u32 = 2;
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: どちらの名前も終わりの印があり、呼び出しの間残る。
+    unsafe {
+        ReplaceFileW(
+            to.as_ptr(),
+            from.as_ptr(),
+            null(),
+            IGNORE_MERGE_ERRORS,
+            null(),
+            null(),
+        ) != 0
+    }
 }
 
 /// 共有を許さないプログラムが開いている間は、短い間だけやり直す。
 /// 書き込み禁止のファイルは待っても変わらないので、すぐに返す。
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
-    patient(path, || fs::remove_file(path))
+    patient(path, REMOVE, || fs::remove_file(path))
 }
 
 #[cfg(windows)]
@@ -83,13 +164,17 @@ fn posix(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn patient(path: &Path, mut work: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+fn patient(
+    path: &Path,
+    wait: Duration,
+    mut work: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     #[cfg(windows)]
     {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         // ERROR_ACCESS_DENIED と ERROR_SHARING_VIOLATION
         const HELD: [Option<i32>; 2] = [Some(5), Some(32)];
-        let limit = Instant::now() + Duration::from_millis(500);
+        let limit = Instant::now() + wait;
         loop {
             match work() {
                 Err(e)
@@ -107,7 +192,7 @@ fn patient(path: &Path, mut work: impl FnMut() -> io::Result<()>) -> io::Result<
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = (path, wait);
         work()
     }
 }
@@ -115,11 +200,45 @@ fn patient(path: &Path, mut work: impl FnMut() -> io::Result<()>) -> io::Result<
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use std::{
-        os::windows::fs::OpenOptionsExt,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{os::windows::fs::OpenOptionsExt, thread, time::Instant};
+
+    #[test]
+    fn puts_aside_only_when_refused() {
+        let dir = std::env::temp_dir().join(format!("theo-aside-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let (tmp, file) = (dir.join("tmp"), dir.join("file"));
+        let mut asked = 0;
+        for refuse in [false, true] {
+            fs::write(&file, "前").unwrap();
+            fs::write(&tmp, "後").unwrap();
+            REFUSE.set(refuse);
+            replace(&tmp, &file, || {
+                asked += 1;
+                assert_eq!(fs::read_to_string(&file)?, "前");
+                Ok(())
+            })
+            .unwrap();
+            REFUSE.set(false);
+            assert_eq!(asked, usize::from(refuse));
+            assert_eq!(fs::read_to_string(&file).unwrap(), "後");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+
+        // 書き込み禁止の物は、退かす方法でも上書きしない。
+        let original = file.metadata().unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&file, locked).unwrap();
+        fs::write(&tmp, "次").unwrap();
+        for refuse in [false, true] {
+            REFUSE.set(refuse);
+            assert!(replace(&tmp, &file, || panic!("退かさない")).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "後");
+        }
+        REFUSE.set(false);
+        fs::set_permissions(&file, original).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn passes_a_sharing_program_and_waits_for_others() {

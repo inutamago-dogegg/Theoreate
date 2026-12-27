@@ -177,6 +177,21 @@ fn verify(path: &Path, expected: Option<&[u8]>) -> Result<()> {
 }
 /// 同じフォルダで同期を済ませ、直前にも原文を確認して入れ替える。
 pub fn replace_file(path: &Path, expected: Option<&[u8]>, new: &[u8]) -> Result<()> {
+    swap(path, expected, new, |tmp| patient::rename(tmp, path))
+}
+/// 作り直せる物か、控えのある物を入れ替える。断られたら、退かしてから置く。
+#[cfg(feature = "history")]
+pub(crate) fn replace_restorable(path: &Path, expected: Option<&[u8]>, new: &[u8]) -> Result<()> {
+    swap(path, expected, new, |tmp| {
+        patient::replace(tmp, path, || Ok(()))
+    })
+}
+fn swap(
+    path: &Path,
+    expected: Option<&[u8]>,
+    new: &[u8],
+    rename: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| Error::Invalid(path.display().to_string()))?;
@@ -186,7 +201,7 @@ pub fn replace_file(path: &Path, expected: Option<&[u8]>, new: &[u8]) -> Result<
     if expected.is_none() {
         publish(&tmp.0, path, |src, dst| fs::hard_link(src, dst))?;
     } else {
-        patient::rename(&tmp.0, path).at(path)?;
+        rename(&tmp.0).at(path)?;
     }
     #[cfg(unix)]
     {

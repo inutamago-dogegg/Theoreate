@@ -190,7 +190,8 @@ impl Store {
             if let Some(data) = v {
                 stage(tmp, data)?;
                 step()?;
-                patient::rename(tmp, &dest).at(&dest)?;
+                // 途中で落ちても、確定の記録からもう一度置く。
+                patient::replace(tmp, &dest, || Ok(())).at(&dest)?;
             } else {
                 remove(&dest)?;
             }
