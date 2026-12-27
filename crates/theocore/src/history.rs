@@ -106,6 +106,8 @@ impl Default for Options {
 /// 戻した原文と前後の番号。後の記録が遅れた場合も予約した番号を返す。
 #[derive(Clone, Debug)]
 pub struct Restored {
+    /// 移った案に、さらに新しい読めない時点があるかもしれない。
+    pub newer_unreadable: bool,
     pub before: String,
     pub before_stamp: String,
     pub after_stamp: String,
@@ -684,7 +686,17 @@ impl History {
                 }
                 Some((*id).to_owned())
             }
-            Target::Switch(id) => Some(d.active(id)?.id.clone()),
+            Target::Switch(id) => {
+                let head = d.active(id)?;
+                let readable = d
+                    .catalog
+                    .points
+                    .iter()
+                    .rev()
+                    .find(|p| p.branch == *id && !d.damaged.contains(&p.id))
+                    .ok_or_else(|| Error::Corrupt(head.id.clone()))?;
+                Some(readable.id.clone())
+            }
             Target::Fork(from, _) => from.map(str::to_owned),
         };
         let mut raw = match &source {
@@ -728,7 +740,7 @@ impl History {
         let files = hashes(ephemeral, &raw);
         let time = (self.0.options.now)().max(d.catalog.points.last().map_or(0, |p| p.time));
         let point = match target {
-            Target::Switch(id) => d.point(dir, &d.active(id)?.id)?,
+            Target::Switch(_) => d.point(dir, source.as_deref().unwrap())?,
             Target::Restore(id) => Point {
                 id: if raw == *current {
                     before.clone()
@@ -760,6 +772,12 @@ impl History {
         };
         state.branch = Some(point.branch.clone());
         let after = point.id.clone();
+        let newer_unreadable = d
+            .catalog
+            .broken
+            .iter()
+            .chain(&d.damaged)
+            .any(|id| serial(id) > serial(&after));
         let before_stamp = stamp(ephemeral, current);
         let after_stamp = state::mark(&point.files);
         d.catalog.intent = Some(point.clone());
@@ -772,6 +790,7 @@ impl History {
             disk: d,
             point,
             restored: Restored {
+                newer_unreadable,
                 before,
                 after,
                 raw,

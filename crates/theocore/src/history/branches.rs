@@ -36,6 +36,8 @@ impl From<Error> for BranchError {
 #[derive(Clone, Copy)]
 pub struct Addition<'a> {
     pub branch: &'a str,
+    /// 依頼を出したときの案の末尾の時点番号。
+    pub last: &'a str,
     pub seen: &'a str,
     pub id: &'a str,
     pub body: &'a str,
@@ -227,6 +229,7 @@ impl History {
     ) -> std::result::Result<Confirmation, BranchError> {
         let Addition {
             branch,
+            last,
             seen,
             id,
             body,
@@ -251,12 +254,18 @@ impl History {
         {
             return Ok(reply);
         }
+        let requested = serial(last).ok_or_else(|| Error::Invalid(last.into()))?;
         if self.branch().as_deref() == Some(branch)
             || state.as_ref().and_then(State::branch) == Some(branch)
         {
             return Err(BranchError::Current);
         }
-        if let Some(bad) = d.catalog.broken.first() {
+        if let Some(bad) = d
+            .catalog
+            .broken
+            .iter()
+            .find(|bad| serial(bad) >= Some(requested))
+        {
             return Err(Error::Corrupt(bad.clone()).into());
         }
         let last = d.point(&self.0.dir, &d.active(branch)?.id)?;

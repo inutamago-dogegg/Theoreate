@@ -41,6 +41,7 @@ fn child() {
                 &mut s,
                 Addition {
                     branch: &id,
+                    last: &id,
                     seen: &mark,
                     id: "r",
                     body: "追加",

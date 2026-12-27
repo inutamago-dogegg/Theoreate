@@ -109,7 +109,8 @@ impl Reader {
         })
     }
 
-    /// 案ごとに直前の値と比較する。反復子を保持すれば途中から再開できる。
+    /// 案ごとに直前の値と比較する。案の最初は、分かれた元の時点と比べる。
+    /// 元が残っていなければ変更として出す。反復子を保持すれば途中から再開できる。
     pub fn object_history<'a>(
         &'a mut self,
         key: &'a str,
@@ -120,11 +121,13 @@ impl Reader {
             .list()
             .into_iter()
             .map(|e| {
-                let previous = e
-                    .point
-                    .as_ref()
-                    .ok()
-                    .and_then(|p| heads.insert(p.branch.clone(), e.id.clone()));
+                // 真偽は、同じ案の中で比べるか。
+                let previous = e.point.as_ref().ok().and_then(|p| {
+                    heads
+                        .insert(p.branch.clone(), e.id.clone())
+                        .map(|id| (id, true))
+                        .or_else(|| p.parent.clone().map(|id| (id, false)))
+                });
                 (e, previous)
             })
             .collect();
@@ -137,9 +140,12 @@ impl Reader {
                 .point
                 .and_then(|_| values.remove(&id).unwrap_or_else(|| read(&id)));
             if let Ok(current) = &value {
-                if let Some(prev) = previous {
+                if let Some((prev, within)) = previous {
                     let older = read(&prev);
-                    let same = older.as_ref().is_ok_and(|v| v == current);
+                    let same = match &older {
+                        Ok(v) => v == current,
+                        Err(_) => !within && current.is_none(),
+                    };
                     values.insert(prev, older);
                     if same {
                         return None;

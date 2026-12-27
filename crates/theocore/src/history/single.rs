@@ -135,6 +135,7 @@ fn worker() {
                 state.as_deref(),
                 Addition {
                     branch: &target,
+                    last: &target,
                     seen: &stamp(|_| false, &raw("開始")),
                     id: "r",
                     body: "追加",
@@ -693,6 +694,103 @@ fn deferred_stays_in_its_branch() {
 }
 
 #[test]
+fn add_with_broken_points() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    let first = h.branch().unwrap();
+    let p = h.prepare_fork(&raw("中"), None, None, "別".into()).unwrap();
+    let last = p.restored.before.clone();
+    let newer = p.restored.after.clone();
+    p.done().unwrap();
+    let request = Addition {
+        branch: &first,
+        last: &last,
+        seen: &stamp(|_| false, &raw("中")),
+        id: "1",
+        body: "追加",
+        raw: &raw("後"),
+    };
+    assert!(matches!(
+        h.add(
+            None,
+            Addition {
+                last: "?",
+                ..request
+            }
+        ),
+        Err(BranchError::History(Error::Invalid(_)))
+    ));
+    let (n, salt) = last.split_once('-').unwrap();
+    let other = if salt == "00000000" {
+        "00000001"
+    } else {
+        "00000000"
+    };
+    let collision = format!("{n}-{other}");
+    for id in [&newer, &collision, &last] {
+        let path = h.0.dir.join(format!("{id}.point"));
+        let original = fs::read(&path).ok();
+        fs::write(&path, b"?").unwrap();
+        assert!(matches!(
+            h.add(None, request),
+            Err(BranchError::History(Error::Corrupt(bad))) if bad == *id
+        ));
+        if let Some(bytes) = original {
+            fs::write(path, bytes).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    fs::write(h.0.dir.join(format!("{first}.point")), b"?").unwrap();
+    let reply = h.add(None, request).unwrap();
+    fs::write(h.0.dir.join(format!("{last}.point")), b"?").unwrap();
+    assert_eq!(
+        h.add(
+            None,
+            Addition {
+                last: "?",
+                ..request
+            }
+        )
+        .unwrap(),
+        reply
+    );
+}
+
+#[test]
+fn switch_to_last_readable_point() {
+    let dir = Temp::new();
+    let h = history(&dir.0);
+    h.open(&raw("元"), None).unwrap();
+    let first = h.branch().unwrap();
+    let p = h.prepare_fork(&raw("中"), None, None, "別".into()).unwrap();
+    assert!(!p.restored.newer_unreadable);
+    let last = p.restored.before.clone();
+    p.done().unwrap();
+    let switch = || h.prepare_switch(&raw("別案"), None, &first);
+    let p = switch().unwrap().unwrap();
+    assert!(!p.restored.newer_unreadable);
+    assert_eq!(p.restored.after, last);
+    drop(p);
+    let broken = h.0.dir.join("999999-00000000.point");
+    fs::write(&broken, b"?").unwrap();
+    let p = switch().unwrap().unwrap();
+    assert!(p.restored.newer_unreadable);
+    assert_eq!(p.restored.after, last);
+    drop(p);
+    fs::remove_file(broken).unwrap();
+    fs::remove_file(h.0.dir.join(format!("{last}.pack"))).unwrap();
+    let p = switch().unwrap().unwrap();
+    assert!(p.restored.newer_unreadable);
+    assert_eq!(p.restored.after, first);
+    assert_eq!(p.restored.raw, raw("元"));
+    drop(p);
+    fs::remove_file(h.0.dir.join(format!("{first}.pack"))).unwrap();
+    assert!(matches!(switch(), Err(Error::Corrupt(_))));
+}
+
+#[test]
 fn added_retry_and_retention() {
     let dir = Temp::new();
     let h = history(&dir.0);
@@ -705,9 +803,11 @@ fn added_retry_and_retention() {
         .unwrap();
     let text = p.state.clone();
     let second = p.restored.after.clone();
+    let last = p.restored.before.clone();
     p.done().unwrap();
     let request = Addition {
         branch: &first,
+        last: &last,
         seen: &stamp(|_| false, &raw("今")),
         id: "1",
         body: "一",
@@ -743,6 +843,7 @@ fn added_retry_and_retention() {
         Some(&text),
         Addition {
             id: "4",
+            last: &reply.result,
             seen: &reply.stamp,
             raw: &raw("次"),
             ..request
@@ -899,9 +1000,28 @@ fn object_events_across_branches_and_damage() {
         .unwrap();
     let branch = fork.restored.after.clone();
     fork.done().unwrap();
-    let mut r = h.reader().unwrap();
-    assert_eq!(r.object_history("a", split_objects).count(), 4);
+    // 分けただけでは出ず、その案で変えたときだけ出る。
+    let ids = |key| -> Vec<_> {
+        h.reader()
+            .unwrap()
+            .object_history(key, split_objects)
+            .map(|e| e.id)
+            .collect()
+    };
+    assert_eq!(ids("a"), [&back, &deleted, &first].map(String::clone));
+    let changed = h.save(&raw("a=3"), Reason::Auto, None).unwrap();
+    let mut events = ids("a");
+    assert_eq!(events.remove(0), changed);
+    assert_eq!(events, [&back, &deleted, &first].map(String::clone));
+    // 分かれた元を読めなければ、最初の時点も出す。もともと無い物は出さない。
+    let path = h.0.dir.join(format!("{back}.point"));
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, b"?").unwrap();
+    assert!(ids("a").contains(&branch));
+    assert!(!ids("c").contains(&branch));
+    fs::write(&path, bytes).unwrap();
     fs::write(h.0.dir.join(format!("{bad}.point")), b"?").unwrap();
+    let mut r = h.reader().unwrap();
     let mut events = r.object_history("a", split_objects);
     assert_eq!(events.next().unwrap().branch, Some(branch));
     let rest: Vec<_> = events.collect();
