@@ -54,6 +54,22 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: |
           cargo test -p theocore --features assist --locked --lib assist::codex::tests:: -- --ignored --nocapture --test-threads=1
+      - name: 接続の時間を、直す前と後で交互に測る(一時)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: |
+          git fetch -q --depth=1 origin 2fdfe81d0a023cb0a4b88509480f87f4d1aa28ad
+          git worktree add -q --detach ../before 2fdfe81d0a023cb0a4b88509480f87f4d1aa28ad
+          export CARGO_TARGET_DIR="$(cygpath -m "$RUNNER_TEMP")/before"
+          (cd ../before && cargo test -p theocore --features assist --locked --lib --no-run)
+          old=$(ls "$CARGO_TARGET_DIR"/debug/deps/theocore-*.exe | head -1)
+          unset CARGO_TARGET_DIR
+          new=$(cargo test -p theocore --features assist --locked --lib --no-run 2>&1 | grep -o '(.*\.exe)' | tr -d '()' | tr '\\' '/')
+          for i in 1 2 3; do
+            for f in "$old" "$new"; do
+              [ "$f" = "$old" ] && echo "== $i 前" || echo "== $i 後"
+              "$f" --ignored --exact assist::codex::tests::connection_time --nocapture 2>&1 | grep '接続'
+            done
+          done
       - name: 実際のごみ箱へ入れて戻す試験
         if: ${{ !cancelled() }}
         run: |

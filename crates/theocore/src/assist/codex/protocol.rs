@@ -376,7 +376,7 @@ impl<'a> Session<'a> {
             }
         }
     }
-    fn begin(&mut self, s: &Settings, r: &Request) -> Result<()> {
+    fn begin(&mut self, s: &Settings, r: &Request, prepare: bool) -> Result<()> {
         let resume = matches!(r.conversation, Conversation::Resume(_));
         let plan = &self.server.plan;
         if resume && !plan.resume
@@ -400,6 +400,9 @@ impl<'a> Session<'a> {
             if a["requiresOpenaiAuth"] == true && a["account"].is_null() {
                 return Err(Failure::Login);
             }
+        }
+        if prepare {
+            return Ok(());
         }
         let mut params = json!({"config":self.server.plan.config,"cwd":self.server.folder.0,"sandbox":"read-only","approvalPolicy":"never","developerInstructions":s.instructions[r.research as usize]});
         if let Some(model) = &s.model {
@@ -464,8 +467,8 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
-    pub(super) fn run(&mut self, c: &Codex, r: &Request) -> Result<()> {
-        let result = self.submit(c, r);
+    pub(super) fn run(&mut self, c: &Codex, r: &Request, prepare: bool) -> Result<()> {
+        let result = self.submit(c, r, prepare);
         if self.server.plan.server {
             if (self.w.cancelled)() && self.sent && self.blocked.is_none() {
                 self.interrupt()
@@ -522,10 +525,10 @@ impl<'a> Session<'a> {
         }
         Err(Failure::Limit(None))
     }
-    fn submit(&mut self, c: &Codex, r: &Request) -> Result<()> {
+    fn submit(&mut self, c: &Codex, r: &Request, prepare: bool) -> Result<()> {
         let exec = !self.server.plan.server;
         if !exec {
-            self.begin(&c.settings, r)?
+            self.begin(&c.settings, r, prepare)?
         }
         if self.link.is_none() {
             return Ok(());

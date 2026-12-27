@@ -8,6 +8,7 @@ pub(super) const REQUIRED: [&str; 6] = [
     "turn/completed",
 ];
 
+#[derive(Clone, Default)]
 pub(super) struct Plan {
     pub(super) args: Vec<String>,
     pub(super) server: bool,
@@ -20,6 +21,43 @@ pub(super) struct Plan {
     pub(super) model: bool,
     pub(super) resume_model: bool,
 }
+
+#[derive(PartialEq)]
+struct Stamp {
+    path: PathBuf,
+    size: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: u64,
+}
+fn stamp(bin: &Path) -> Option<Stamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
+    let path = bin.canonicalize().ok()?;
+    let m = path.metadata().ok()?;
+    if m.len() == 0 || bin.symlink_metadata().ok()?.len() == 0 {
+        return None;
+    }
+    Some(Stamp {
+        path,
+        size: m.len(),
+        modified: m.modified().ok()?,
+        #[cfg(unix)]
+        identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        #[cfg(windows)]
+        created: m.creation_time(),
+    })
+}
+pub(super) struct Cached {
+    stamp: Stamp,
+    version: String,
+    shape: Plan,
+}
+
 fn rpc(schema: &Value, name: &str) -> bool {
     schema["oneOf"].as_array().is_some_and(|messages| {
         messages.iter().any(|m| {
@@ -58,50 +96,98 @@ pub(super) fn compatible(version: &str, client: &Value, events: &Value) -> bool 
             .all(|(i, name)| rpc(if i < 4 { client } else { events }, name))
 }
 
-fn run(bin: &Path, cwd: &Path, args: &[&str], w: &Wait) -> Result<String> {
-    w.tick()?;
-    // 確かめの一つが止まっても、全体の制限時間を使い切らない。
-    let own = Wait {
-        cancelled: w.cancelled,
-        start: Instant::now(),
-        limit: Duration::from_secs(30),
-    };
-    let result = probe(bin, cwd, args, &own);
-    #[cfg(test)]
-    eprintln!("{:?} {:?}", args.last(), own.start.elapsed());
-    result.map_err(|e| match (e, w.tick()) {
-        (_, Err(e)) => e,
-        (Failure::Timeout, _) => Failure::Interrupted,
-        (e, _) => e,
-    })
+struct Probe {
+    start: Instant,
+    process: Option<Process>,
+    out: String,
+    result: Option<Result<String>>,
 }
-fn probe(bin: &Path, cwd: &Path, args: &[&str], w: &Wait) -> Result<String> {
-    let mut p = Process::spawn(
-        bin,
-        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        cwd,
-    )?;
-    p.input.take();
-    let mut out = String::new();
-    while let Some(line) = p.line(w)? {
-        #[cfg(test)]
-        let Some(line) = line.strip_prefix("probe:").map(String::from) else {
-            continue;
+impl Probe {
+    fn start(bin: &Path, cwd: &Path, args: &[&str]) -> Self {
+        let start = Instant::now();
+        let child = Process::spawn(
+            bin,
+            &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            cwd,
+        );
+        let (process, result) = match child {
+            Ok(mut p) => {
+                p.input.take();
+                (Some(p), None)
+            }
+            Err(e) => (None, Some(Err(e))),
         };
-        out.push_str(&line);
-        out.push('\n');
-    }
-    loop {
-        if let Some(status) = p.tree.child.try_wait().map_err(|_| p.error)? {
-            return if status.success() {
-                Ok(out)
-            } else {
-                Err(p.error)
-            };
+        Self {
+            start,
+            process,
+            out: String::new(),
+            result,
         }
-        thread::sleep(w.tick()?);
+    }
+
+    fn poll(&mut self) {
+        let Some(p) = &mut self.process else { return };
+        let result = if self.start.elapsed() >= Duration::from_secs(30) {
+            Err(Failure::Interrupted)
+        } else {
+            // 出力が続いても、ほかの子と取りやめを定期的に見る。
+            let mut disconnected = false;
+            let mut drained = false;
+            for _ in 0..256 {
+                match p.rx.try_recv() {
+                    Ok(Ok(line)) => {
+                        #[cfg(test)]
+                        let Some(line) = line.strip_prefix("probe:").map(String::from) else {
+                            continue;
+                        };
+                        self.out.push_str(line.as_str());
+                        self.out.push('\n');
+                    }
+                    Ok(Err(e)) => p.error = e,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        drained = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            match p.tree.child.try_wait() {
+                Ok(None) => return,
+                // 孫が出力を開いたままでも、少し待ってから子の結果で決める。
+                Ok(Some(_))
+                    if !disconnected
+                        && (!drained
+                            || p.gone.get_or_insert_with(Instant::now).elapsed()
+                                < Duration::from_millis(500)) =>
+                {
+                    return;
+                }
+                Ok(Some(status)) if status.success() => Ok(std::mem::take(&mut self.out)),
+                _ => Err(p.error),
+            }
+        };
+        self.process = None;
+        self.result = Some(result);
+    }
+
+    fn finish(mut self, w: &Wait, others: &mut [&mut Probe]) -> Result<String> {
+        loop {
+            w.tick()?;
+            self.poll();
+            if let Some(result) = self.result.take() {
+                return result;
+            }
+            for probe in others.iter_mut() {
+                probe.poll();
+            }
+            thread::sleep(w.tick()?);
+        }
     }
 }
+
 fn schema(cwd: &Path, version: &str, plan: &mut Plan) -> Option<bool> {
     let root = cwd.join("schema");
     let load = |name: &str| serde_json::from_slice::<Value>(&fs::read(root.join(name)).ok()?).ok();
@@ -188,60 +274,98 @@ pub(super) fn list_args(policy: &[String]) -> Vec<&str> {
 pub(super) fn negotiate(
     bin: &Path,
     cwd: &Path,
-    s: &Settings,
+    codex: &Codex,
     r: &Request,
     w: &Wait,
     force_exec: bool,
 ) -> Result<Plan> {
-    let version = run(bin, cwd, &["--version"], w)?;
+    let s = &codex.settings;
     let mut args: Vec<String> = serde_json::from_str(include_str!("policy.json")).unwrap();
     if let Some(e) = &s.effort {
         args.extend(["-c".into(), format!("model_reasoning_effort={}", json!(e))]);
     }
-    let mut plan = Plan {
-        args: vec![],
-        server: false,
-        config: Value::Null,
-        account: false,
-        exclude: false,
-        environments: false,
-        resume: false,
-        output: false,
-        model: false,
-        resume_model: false,
-    };
     let isolation = Failure::Isolation { sent: false };
-    if !force_exec {
-        let generated = run(
-            bin,
-            cwd,
-            &[
-                "app-server",
-                "generate-json-schema",
-                "--experimental",
-                "--out",
-                "schema",
-            ],
-            w,
-        );
+    let (version, mut plan) = loop {
         w.tick()?;
-        plan.server = generated.is_ok() && schema(cwd, &version, &mut plan) == Some(true);
-        if cwd.join("schema").exists() {
-            fs::remove_dir_all(cwd.join("schema")).map_err(|_| Failure::Storage)?
-        }
-        if plan.server {
-            let list = run(bin, cwd, &list_args(&args), w);
-            w.tick()?;
-            let list = list.map_err(|e| {
-                if e == Failure::Interrupted {
-                    isolation
-                } else {
-                    e
+        let mut plan = Plan::default();
+        let version;
+        if force_exec {
+            version = Probe::start(bin, cwd, &["--version"]).finish(w, &mut [])?;
+        } else {
+            let before = stamp(bin);
+            let cached = {
+                let mut cache = codex.cache.lock().unwrap();
+                if cache.as_ref().map(|c| &c.stamp) != before.as_ref() {
+                    *cache = None;
                 }
-            })?;
-            plan.config = overrides(&list).ok_or(isolation)?;
+                cache.as_ref().map(|c| (c.version.clone(), c.shape.clone()))
+            };
+            let mut list;
+            let fresh = cached.is_none();
+            if let Some((v, shape)) = cached {
+                version = v;
+                plan = shape;
+                list = Probe::start(bin, cwd, &list_args(&args));
+            } else {
+                let v = Probe::start(bin, cwd, &["--version"]);
+                w.tick()?;
+                let mut generated = Probe::start(
+                    bin,
+                    cwd,
+                    &[
+                        "app-server",
+                        "generate-json-schema",
+                        "--experimental",
+                        "--out",
+                        "schema",
+                    ],
+                );
+                w.tick()?;
+                list = Probe::start(bin, cwd, &list_args(&args));
+                version = v.finish(w, &mut [&mut generated, &mut list])?;
+                if recent(&version, false) {
+                    let result = generated.finish(w, &mut [&mut list]);
+                    w.tick()?;
+                    plan.server = result.is_ok() && schema(cwd, &version, &mut plan) == Some(true);
+                } else {
+                    drop(generated);
+                }
+                if cwd.join("schema").exists() {
+                    fs::remove_dir_all(cwd.join("schema")).map_err(|_| Failure::Storage)?;
+                }
+            }
+            if !plan.server {
+                drop(list);
+            } else {
+                let result = list.finish(w, &mut []);
+                w.tick()?;
+                if !fresh && stamp(bin) != before {
+                    *codex.cache.lock().unwrap() = None;
+                    continue;
+                }
+                let rows = result.map_err(|e| {
+                    if e == Failure::Interrupted {
+                        isolation
+                    } else {
+                        e
+                    }
+                })?;
+                let config = overrides(&rows).ok_or(isolation)?;
+                if fresh
+                    && let Some(stamp_before) = before
+                    && stamp(bin).as_ref() == Some(&stamp_before)
+                {
+                    *codex.cache.lock().unwrap() = Some(Cached {
+                        stamp: stamp_before,
+                        version: version.clone(),
+                        shape: plan.clone(),
+                    });
+                }
+                plan.config = config;
+            }
         }
-    }
+        break (version, plan);
+    };
     if r.research {
         *args
             .iter_mut()
@@ -249,7 +373,8 @@ pub(super) fn negotiate(
             .ok_or(isolation)? = r#"web_search="live""#.into();
     }
     if !plan.server {
-        let help = run(bin, cwd, &["exec", "--help"], w);
+        w.tick()?;
+        let help = Probe::start(bin, cwd, &["exec", "--help"]).finish(w, &mut []);
         w.tick()?;
         let unsupported = if recent(&version, true) {
             isolation

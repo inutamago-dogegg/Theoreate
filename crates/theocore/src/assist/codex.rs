@@ -258,10 +258,26 @@ impl Process {
         }
     }
 }
+type Preparation = std::sync::OnceLock<Result<()>>;
+#[derive(Default)]
+struct Connections {
+    generation: u64,
+    preparing: [Option<Arc<Preparation>>; 2],
+}
+
+#[derive(Clone, Copy)]
+enum Action<'a> {
+    Check,
+    Prepare,
+    Request(&'a Link),
+}
+
 /// 同時実行中の依頼とは別に、待機中の一つだけを共有する。
 #[derive(Clone)]
 pub struct Codex {
     idle: Arc<Mutex<Option<Server>>>,
+    connections: Arc<Mutex<Connections>>,
+    cache: Arc<Mutex<Option<compat::Cached>>>,
     settings: Arc<Settings>,
     #[cfg(test)]
     case: &'static str,
@@ -273,6 +289,8 @@ impl Codex {
     pub fn new(settings: Settings) -> Self {
         Self {
             idle: Default::default(),
+            connections: Default::default(),
+            cache: Default::default(),
             settings: Arc::new(settings),
             #[cfg(test)]
             case: tests::CASE.get(),
@@ -282,35 +300,105 @@ impl Codex {
     }
     /// 待機しているプロセスを終了する。
     pub fn shutdown(&self) {
-        let idle = self.idle.lock().unwrap().take();
+        let idle = {
+            let mut state = self.connections.lock().unwrap();
+            state.generation = state.generation.wrapping_add(1);
+            state.preparing = Default::default();
+            self.idle.lock().unwrap().take()
+        };
         drop(idle)
     }
     /// 作品を送らず、起動、認証と道具の無効化を同期的に確認する。
     pub fn check(&self, cancelled: &dyn Fn() -> bool) -> std::result::Result<(), Failure> {
-        self.execute(&Request::default(), None, cancelled)
+        self.execute(&Request::default(), Action::Check, cancelled)
     }
-    fn execute(
+    /// 会話を始めずに接続と認証を済ませ、次の依頼に備える。
+    pub fn prepare(
         &self,
-        r: &Request,
-        link: Option<&Link>,
+        research: bool,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<()> {
-        let s = &self.settings;
+    ) -> std::result::Result<(), Failure> {
+        self.execute(
+            &Request {
+                research,
+                ..Default::default()
+            },
+            Action::Prepare,
+            cancelled,
+        )
+    }
+    fn execute(&self, r: &Request, action: Action, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        let index = r.research as usize;
+        let generation = self.connections.lock().unwrap().generation;
         let w = Wait {
             cancelled,
             start: Instant::now(),
-            limit: s.limits[r.research as usize],
+            limit: self.settings.limits[index],
         };
-        let bin = s.validate(r)?;
+        let bin = self.settings.validate(r)?;
         w.tick()?;
-        if let Some(l) = link {
+        if let Action::Request(l) = action {
             l.send(Event::State(State::Connecting))
         }
-        let mut idle = if link.is_some() {
-            self.idle.lock().unwrap().take()
-        } else {
-            None
+        let mut preparation = None;
+        let idle = loop {
+            w.tick()?;
+            let pending = {
+                let mut state = self.connections.lock().unwrap();
+                if state.generation != generation || matches!(action, Action::Check) {
+                    break None;
+                }
+                if let Some(pending) = &state.preparing[index] {
+                    pending.clone()
+                } else {
+                    if matches!(action, Action::Prepare) {
+                        preparation = Some(
+                            state.preparing[index]
+                                .insert(Arc::new(Preparation::new()))
+                                .clone(),
+                        );
+                    }
+                    break self.idle.lock().unwrap().take();
+                }
+            };
+            while pending.get().is_none()
+                && self.connections.lock().unwrap().generation == generation
+            {
+                thread::sleep(w.tick()?);
+            }
+            w.tick()?;
+            if matches!(action, Action::Prepare)
+                && let Some(result) = pending.get()
+            {
+                return *result;
+            }
         };
+        let result = self.connect(bin, r, action, &w, generation, idle);
+        if let Some(pending) = preparation {
+            let mut state = self.connections.lock().unwrap();
+            let _ = pending.set(result);
+            if state.generation == generation {
+                state.preparing[index] = None;
+            }
+        }
+        result
+    }
+
+    fn connect(
+        &self,
+        bin: &Path,
+        r: &Request,
+        action: Action,
+        w: &Wait,
+        generation: u64,
+        mut idle: Option<Server>,
+    ) -> Result<()> {
+        let s = &self.settings;
+        let link = match action {
+            Action::Request(l) => Some(l),
+            _ => None,
+        };
+        let prepare = matches!(action, Action::Prepare);
         let mut fallback = false;
         loop {
             if let Some(v) = &mut idle
@@ -325,8 +413,8 @@ impl Codex {
                     let folder = Folder::create(s)?;
                     #[cfg(test)]
                     fs::write(folder.0.join("test-transport"), self.case).unwrap();
-                    let plan =
-                        compat::negotiate(bin, &folder.0, s, r, &w, fallback).inspect_err(|e| {
+                    let plan = compat::negotiate(bin, &folder.0, self, r, w, fallback)
+                        .inspect_err(|e| {
                             if matches!(e, Failure::Isolation { .. })
                                 && let Some(l) = link
                             {
@@ -352,9 +440,15 @@ impl Codex {
                     }
                 }
             };
-            let mut session = Session::new(&mut server, &w, link);
-            let result = session.run(self, r);
-            if session.fallback && !fallback && !cancelled() {
+            let ready = prepare && server.initialized;
+            let mut session = Session::new(&mut server, w, link);
+            let result = if ready {
+                Ok(())
+            } else {
+                session.run(self, r, prepare)
+            };
+            if session.fallback && !fallback && !(w.cancelled)() {
+                *self.cache.lock().unwrap() = None;
                 fallback = true;
                 continue;
             }
@@ -363,9 +457,18 @@ impl Codex {
             {
                 l.send(session.blocked.take().unwrap_or_else(unknown));
             }
-            if result.is_ok() && link.is_some() && server.plan.server && !cancelled() {
-                let previous = self.idle.lock().unwrap().replace(server);
-                drop(previous)
+            if result.is_ok() && !matches!(action, Action::Check) && server.plan.server {
+                if prepare {
+                    w.tick()?;
+                }
+                if !(w.cancelled)() {
+                    let state = self.connections.lock().unwrap();
+                    if state.generation == generation {
+                        let previous = self.idle.lock().unwrap().replace(server);
+                        drop(state);
+                        drop(previous);
+                    }
+                }
             }
             return result;
         }
@@ -373,7 +476,7 @@ impl Codex {
 }
 impl Provider for Codex {
     fn run(&self, r: &Request, link: &Link) -> Result<()> {
-        self.execute(r, Some(link), &|| link.cancelled())
+        self.execute(r, Action::Request(link), &|| link.cancelled())
     }
 }
 struct Server {
