@@ -226,6 +226,15 @@ impl Store {
     pub(super) fn backup(&self) -> Result<Option<Files>> {
         Ok(self.backup_parts()?.map(|(files, _)| files))
     }
+    #[cfg(feature = "history")]
+    pub(super) fn replace_backup(&self, files: &Files) -> Result<()> {
+        let path = self.path(&self.previous_name())?;
+        let old = match fs::read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            r => Some(r.at(&path)?),
+        };
+        replace_file(&path, old.as_deref(), json(files).as_bytes())
+    }
     fn backup_parts(&self) -> Result<Option<(Files, Option<String>)>> {
         let n = self.previous_name();
         let Some(data) = optional(&self.path(&n)?)? else {

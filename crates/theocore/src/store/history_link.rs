@@ -57,10 +57,20 @@ impl History {
         self.capture(s.raw(), reason, name, false, || s.record_files(s.raw()))
     }
 
-    /// 閉じる直前の形を残す。
-    /// 接続先が違う場合や記録できない場合は Err。
+    /// 閉じる直前の形を残す。別の窓の変更が `check_record` に通れば、控えもその形に合わせる。
+    /// 接続先が違う場合や、記録か控えを書けない場合は Err。
     pub fn close(&self, s: &Store) -> Result<()> {
-        self.save_store(s, Reason::Auto, None).map(|_| ())
+        self.check(s)?;
+        let mut backup = Ok(());
+        self.capture(s.raw(), Reason::Auto, None, false, || {
+            let files = s.record_files(s.raw())?;
+            // 確かめていない形で、使える控えを上書きしない。
+            if s.record_check.is_some() {
+                backup = s.replace_backup(&files);
+            }
+            Some(files)
+        })?;
+        backup
     }
     /// 今の形に名前を付ける。
     /// 接続先が違う場合や時点と名前を記録できない場合は Err。

@@ -123,6 +123,41 @@ fn missing_or_unreadable_card_keeps_local_text() {
 }
 
 #[test]
+fn closing_updates_the_backup_only_with_a_checked_whole_work() {
+    // 0は検査なし。1から順に、使える形、検査に通らない形、読めないカード、消えたカード。
+    for case in 0..5 {
+        let (dir, mut a, h) = setup();
+        let mut mine = data(false);
+        mine.insert("cards/1".into(), "A".into());
+        a.save(mine).unwrap();
+        let path = dir.join(L.workspace).join("previous.json");
+        let before = fs::read(&path).unwrap();
+        let mut b = open(&dir).unwrap();
+        let mut other = a.raw().clone();
+        other.insert("cards/2".into(), "B".into());
+        b.save(other.clone()).unwrap();
+        // B の保存でも控えは変わるので、A の控えに戻してから閉じる。
+        fs::write(&path, &before).unwrap();
+        if case > 0 {
+            a.check_record(move |f| case != 2 && f.contains_key("cards/2"));
+        }
+        match case {
+            3 => fs::write(dir.join("cards/2"), [255]).unwrap(),
+            4 => fs::remove_file(dir.join("cards/2")).unwrap(),
+            _ => (),
+        }
+        Writer::start(a).unwrap().close().unwrap();
+        if case == 1 {
+            assert_eq!(Store::previous(&dir, L).unwrap(), other);
+        } else {
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        let known = if case < 2 { "B" } else { "前" };
+        assert_eq!(latest(&h)["cards/2"], known);
+    }
+}
+
+#[test]
 fn unused_files_and_unfinished_writes_are_left_out() {
     let (dir, mut a, h) = setup();
     fs::write(dir.join("cards/9"), "使っていない").unwrap();
