@@ -1,5 +1,5 @@
 use super::*;
-use crate::patient::patient;
+use crate::patient;
 
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
@@ -53,7 +53,7 @@ fn delete(dir: &Path, name: &str) -> Result<()> {
     let path = dir.join(name);
     local(&path)?;
     step()?;
-    patient(&path, || fs::remove_file(&path)).at(&path)?;
+    patient::remove(&path).at(&path)?;
     #[cfg(unix)]
     sync::directory(dir).at(dir)?;
     step()
