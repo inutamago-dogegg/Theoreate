@@ -1,10 +1,10 @@
 # pc-queue
 
-全部の担当が、このPCでのビルドと窓の試験を通す入口。PCが固まるのを防ぐ。
+一台のWindowsで、いくつもの作業のビルドと窓の試験を並べて流す入口。PCが固まるのを防ぐ。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\user\WorkSpace\Softs\theo-work\tools\queue.ps1 -Tool Theopuzzle -Kind build -Minutes 20 -- cargo test -p theopuzzle
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\user\WorkSpace\Softs\theo-work\tools\queue.ps1 -Status
+powershell -NoProfile -ExecutionPolicy Bypass -File <置いた場所>\queue.ps1 -Tool Theopuzzle -Kind build -Minutes 20 -- cargo test -p theopuzzle
+powershell -NoProfile -ExecutionPolicy Bypass -File <置いた場所>\queue.ps1 -Status
 ```
 
 - `-Tool` は Theopuzzle、Theocore、Theorenone、Theorenderer、Theotale。実行する場所は、呼んだときのフォルダ。
@@ -16,8 +16,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\user\WorkSpace\Soft
 
 ## 決まり
 
-- ビルドは同時に二本。cargo は `-j 3` まで(二本で6、12コアの半分)。省けば3、4以上を書くと3に下げて一行知らせる。窓の試験は別枠で一度に一つ。
-- どちらも普通の優先度で動かす(子プロセスも)。低い優先度では、本人のアプリとCodexがCPUを使い切っている間、まったく進まなかった(同じ計算の15秒で、低いと0.3秒、普通だと9秒。2026-12-27)。
+- ビルドは同時に二本。cargo は `-j 3` まで(二本で6。12コアのPCの半分)。省けば3、4以上を書くと3に下げて一行知らせる。窓の試験は別枠で一度に一つ。
+- どちらも普通の優先度で動かす(子プロセスも)。低い優先度では、ほかのアプリがCPUを使い切っている間、まったく進まなかった(同じ計算の15秒で、低いと0.3秒、普通だと9秒。2026-12-27)。
 - 枠1は Theopuzzle と Theocore を来た順に。どちらも待っていなければ、ほかも使える。枠2は Theorenone、Theorenderer、Theotale の順。どれも待っていなければ、Theopuzzle と Theocore も使える。同じツールの中は来た順。窓は Theopuzzle と Theocore を来た順に、その後にほかを上の順で並べる。
 - 終わったら、残った子プロセスも終わらせてから枠を空ける。
 

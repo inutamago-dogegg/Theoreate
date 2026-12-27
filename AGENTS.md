@@ -1,6 +1,8 @@
 # Theoreate / Theocore
 
-一つの指示で複数のセオツールをまとめて動かすハブがTheoreate。全ツールが使う共通の仕様とライブラリがTheocore。どちらもこのリポジトリで扱う。まだ設計とモックだけで、製品のコードはない。
+一つの指示で複数のセオツールをまとめて動かすハブがTheoreate。全ツールが使う共通の仕様とライブラリがTheocore。どちらもこのリポジトリで扱う。Theocoreのコードは [crates/theocore](crates/theocore/README.md) にあり、計画は [Theocore-Build.md](docs/Theocore-Build.md)。Theoreate(ハブ)は設計とモックだけ。
+
+このリポジトリは公開されている。パソコンの場所、メールアドレスなどの個人の情報、他人の著作物を入れない。変更のたびに、同じプルリクエストでREADMEと文書も今の状態に合わせる。
 
 ## 読む順番
 
