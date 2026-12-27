@@ -1,6 +1,6 @@
 # Theocoreを作って入れる
 
-2026-12-26　本人の判断「共通基盤をちゃんと全部導入し、一つの製品として出せるレベルになってから渡す」を受けた、実装の計画。設計の確定事項は [Theocore.md](Theocore.md)、[Theocore-Review.md](Theocore-Review.md)、[Theocore-Readiness.md](Theocore-Readiness.md)、[Theocore-UX.md](Theocore-UX.md) のD55〜D82。ここでは、今のコードを比べて決めた範囲、置き場所、順番、渡す条件を書く。
+2026-12-26　共通基盤を全部入れ、一つの製品として出せるようになってから各ツールを渡すための、実装の計画。設計の確定事項は [Theocore.md](Theocore.md)、[Theocore-Review.md](Theocore-Review.md)、[Theocore-Readiness.md](Theocore-Readiness.md)、[Theocore-UX.md](Theocore-UX.md) のD55〜D82。ここでは、今のコードを比べて決めた範囲、置き場所、順番、渡す条件を書く。
 
 ## 1　何のためか
 
