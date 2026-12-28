@@ -255,6 +255,18 @@ function Write-Ticket {
     $b = $utf8.GetBytes(($me | ConvertTo-Json -Compress))
     $ticket.SetLength(0); $ticket.Write($b, 0, $b.Length); $ticket.Flush()
 }
+# 終わった仕事を一行ずつ残す。書けなくても、仕事の結果は変えない。
+function Write-Record {
+    try {
+        $end = [DateTime]::UtcNow
+        $from = if ($me.started) { [long]$me.started } else { $end.Ticks }
+        $row = @($end.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'), $me.tool, $me.kind, $me.slot,
+            [int](($from - $me.created) / [TimeSpan]::TicksPerSecond), [int](($end.Ticks - $from) / [TimeSpan]::TicksPerSecond),
+            $code, $me.folder, $me.command) | ForEach-Object { ([string]$_) -replace '\s+', ' ' }
+        Use-Gate { [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'runs.tsv'), ($row -join "`t") + "`n", $utf8) }
+    }
+    catch { Write-Line "[queue] 記録を残せません: $($_.Exception.Message)" }
+}
 $ticket = $null; $job = $null; $code = $REFUSED
 try {
     Use-Gate {
@@ -304,6 +316,6 @@ finally {
         if (-not $job.Finish()) { Write-Line '[queue] 終わらない子プロセスが残っています' }
         $job.Dispose()
     }
-    if ($ticket) { $ticket.Dispose() }
+    if ($ticket) { $ticket.Dispose(); Write-Record }
     [Environment]::Exit($code)
 }

@@ -1,1 +1,3 @@
 target/
+/tools/pc-queue/runs.tsv
+/tools/pc-queue/state/

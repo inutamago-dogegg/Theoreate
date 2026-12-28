@@ -162,6 +162,8 @@ try {
     $alive = Wait-For { Leaf }
     [void]$t.WaitForExit(240000)
     Check '上限で子孫ごと終わり、専用のコード' ($alive -and $t.ExitCode -eq 240 -and -not (Leaf)) "$alive $($t.ExitCode)"
+    $rows = @([IO.File]::ReadAllLines((Join-Path $root 'runs.tsv'), $utf8) | ForEach-Object { , ($_ -split "`t") })
+    Check '終わった仕事が一行ずつ残る' (@($rows | Where-Object { $_.Count -ne 9 }).Count -eq 0 -and $rows[-1][1] -eq 'Theocore' -and $rows[-1][6] -eq '240' -and [int]$rows[-1][5] -ge 18 -and $rows[-1][7] -eq $work) ($rows[-1] -join '|')
 }
 finally {
     foreach ($p in $started) { if (-not $p.HasExited) { $p.Kill() } }
