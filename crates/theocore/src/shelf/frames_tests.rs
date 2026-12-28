@@ -232,6 +232,27 @@ fn existing() {
 }
 
 #[test]
+fn a_refused_finish_can_be_tried_again() {
+    let t = Temp::new("again");
+    let r = request(A, 3);
+    for i in 0..3_u16 {
+        let mut part = r.clone();
+        if i > 0 {
+            part["frame"] = json!(i);
+        }
+        stream::chunk(&t.0, &part, &i.to_le_bytes()).unwrap();
+    }
+    // 行き先の名前がふさがっている間は断られる。届いた絵は残る。
+    fs::create_dir(t.0.join(A)).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(stream::finish(&t.0, &r), Err(Error::Exists(_))));
+    }
+    fs::remove_dir(t.0.join(A)).unwrap();
+    stream::finish(&t.0, &r).unwrap();
+    verify(&t.0, A, false, &r["info"]);
+}
+
+#[test]
 fn stop_during_copy() {
     let t = Temp::new("stop");
     let s = t.shelf();
