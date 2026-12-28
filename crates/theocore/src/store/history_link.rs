@@ -10,8 +10,17 @@ impl Store {
     }
 
     /// 履歴を接続する。記録の失敗は take_warning に残す。
+    /// 自動の記録がほかの窓の保存と重なっただけなら知らせず、形を持っておいて次の機会に残す。
     pub fn history(&mut self, options: Options) -> (History, Choice) {
         if let Some(previous) = self.history.take() {
+            // つなぎ直すと持っていた形が消えるので、先に残す。
+            if previous.has_deferred()
+                && let Err(e) = previous
+                    .lock_within(WAIT)
+                    .and_then(|lock| previous.record_deferred(lock))
+            {
+                self.warn(e)
+            }
             while let Some(e) = previous.take_warning() {
                 self.warnings.push_back(e);
             }
@@ -40,7 +49,10 @@ impl Store {
         }
         let auto = h.clone();
         self.hook = Some(Box::new(move |store, raw| {
-            auto.auto_with(raw, || store.record_files(raw)).map(|_| ())
+            match auto.auto_with(raw, || store.record_files(raw)) {
+                Err(Error::Busy(..)) => Ok(()),
+                result => result.map(|_| ()),
+            }
         }));
         self.history = Some(h.clone());
         (h, choice)
@@ -88,6 +100,12 @@ impl History {
     /// 接続先が違う場合や記録できない場合は Err。
     pub fn saved(&self, s: &Store) -> Result<String> {
         self.save_store(s, Reason::Saved, None)
+    }
+
+    /// 昔の形から持ってくるなど、人が押した変更の直前を残す。種類は自動の記録と同じ。
+    /// 接続先が違う場合や記録できない場合は Err。
+    pub fn before_change(&self, s: &Store) -> Result<String> {
+        self.save_store(s, Reason::Auto, None)
     }
 
     /// AI による変更の直前を残す。

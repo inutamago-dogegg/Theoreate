@@ -23,6 +23,8 @@ pub use crate::shared::{Error, Files, Result, replace_file};
 mod history_link;
 mod writer;
 pub use writer::{Receipt, Writer};
+#[cfg(all(test, feature = "history"))]
+mod deferred_tests;
 #[cfg(test)]
 pub(crate) mod failures;
 
