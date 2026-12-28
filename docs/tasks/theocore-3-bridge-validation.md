@@ -21,6 +21,8 @@
 | 変更を開始し、結果待ちで期限切れ | 13 | `{"kind":"pending","request":"r1"}` |
 | 送信後に返答を受け取れず、変更の成否が不明 | 11 | `{"kind":"disconnected"}` |
 
+読み取りの返事に `"image":{"mimeType":"image/png","data":"Base64"}` を入れると、MCP では絵として分けて渡し、文字の返事と structuredContent からは外す。文字のままだと、AIは絵を見られず、長い文字列だけを読むことになる。CLI では入れた形のまま返す。
+
 MCP は tools/call の result.isError が true で、structuredContent と content のテキストに同じ失敗を返す。pending や切断の後は CLI の status で同じ番号を調べる。waiting、running なら再照会し、applied なら result と stamp を使う。結果待ちの期限で実行中の処理は中止しない。
 
 ## 番号と確定結果
