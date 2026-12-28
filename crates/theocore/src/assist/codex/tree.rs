@@ -27,11 +27,9 @@ impl Tree {
  exec "$@""#).arg("worker").arg(std::process::id().to_string()).arg(bin);
             c
         };
-        // exec の作業先を変えても、親の利用者名と作業場所は環境に残る。
-        if args.first().is_some_and(|a| a == "exec") {
-            for key in ["USERNAME", "USER", "LOGNAME", "PWD", "OLDPWD", "INIT_CWD"] {
-                cmd.env_remove(key);
-            }
+        // 作業先を変えても、親の利用者名と作業場所は環境に残る。
+        for key in ["USERNAME", "USER", "LOGNAME", "PWD", "OLDPWD", "INIT_CWD"] {
+            cmd.env_remove(key);
         }
         #[cfg(test)]
         if std::env::var("TEST_JOB_STAGE").as_deref() == Ok("owner") {

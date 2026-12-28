@@ -236,6 +236,14 @@ fn stdio() {
         if case.starts_with("note-") {
             inspect_input(&case, &line);
         }
+        if case == "private-exec" {
+            for (name, value) in env::vars() {
+                assert!(
+                    !PRIVATE[2..].iter().any(|m| value.contains(m)),
+                    "混入: {name}"
+                );
+            }
+        }
         let r: Value = serde_json::from_str(&line).unwrap();
         if case.starts_with("settle-") && settle_tests::rpc(&case, &r, count) {
             continue;
