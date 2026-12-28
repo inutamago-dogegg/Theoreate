@@ -264,6 +264,80 @@ fn closing_waits_a_second_for_the_other_window() {
 }
 
 #[test]
+fn pressed_actions_wait_a_second_for_the_other_window() {
+    let (dir, mut s, h) = setup();
+    let first = h.named(&s, "先".into()).unwrap();
+    s.save(data(true)).unwrap();
+    let home = h.branch().unwrap();
+    let lock = dir.join(L.workspace).join("lock");
+    let hold = || {
+        let file = File::options().read(true).write(true).open(&lock).unwrap();
+        file.lock().unwrap();
+        file
+    };
+    type Act<'a> = Box<dyn Fn(&mut Store) -> Result<()> + 'a>;
+    let acts: [(&str, Act); 6] = [
+        ("名前", Box::new(|s| h.named(s, "後".into()).map(drop))),
+        ("手動", Box::new(|s| h.saved(s).map(drop))),
+        (
+            "分ける",
+            Box::new(|s| {
+                let seen = s.stamp();
+                h.fork(s, &seen, None, "別".into()).map(drop)
+            }),
+        ),
+        (
+            "切り替え",
+            Box::new(|s| {
+                let seen = s.stamp();
+                h.switch(s, &seen, &home).map(|r| assert!(r.is_some()))
+            }),
+        ),
+        (
+            "戻す",
+            Box::new(|s| {
+                let seen = s.stamp();
+                h.restore(s, &seen, &first).map(drop)
+            }),
+        ),
+        (
+            "控え",
+            Box::new(|_| Store::restore(&dir, L, |_, _| Ok(vec![])).map(drop)),
+        ),
+    ];
+    for (name, act) in &acts {
+        let file = hold();
+        let start = Instant::now();
+        assert!(matches!(act(&mut s), Err(Error::Busy(..))), "{name}");
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_secs(1) && waited < Duration::from_secs(5),
+            "{name} {waited:?}"
+        );
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(600));
+            drop(file);
+        });
+        act(&mut s).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        release.join().unwrap();
+    }
+}
+
+#[test]
+fn a_change_from_the_other_window_is_refused_without_waiting() {
+    let (dir, mut s, h) = setup();
+    let first = h.named(&s, "先".into()).unwrap();
+    let seen = s.stamp();
+    fs::write(dir.join("cards/2"), "相手").unwrap();
+    let start = Instant::now();
+    assert!(matches!(
+        h.restore(&mut s, &seen, &first),
+        Err(Error::Stale { .. })
+    ));
+    assert!(start.elapsed() < Duration::from_millis(900));
+}
+
+#[test]
 fn unused_files_and_unfinished_writes_are_left_out() {
     let (dir, mut a, h) = setup();
     fs::write(dir.join("cards/9"), "使っていない").unwrap();

@@ -1,7 +1,7 @@
 use super::*;
 use crate::history::{Addition, BranchError, Choice, History, Options, Reason, Restored, Target};
-/// 閉じる時に、ほかの窓の保存を待つ長さ。
-const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// 閉じる時と、人が押した操作で、ほかの窓の保存を待つ長さ。
+const WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 impl Store {
     /// 時点を残す前に、手元と違うディスクの形を検査する。false なら手元の原文を残す。
     /// 作品が使っていないファイルは、ここで外せる。
@@ -56,14 +56,17 @@ impl History {
 
     fn save_store(&self, s: &Store, reason: Reason, name: Option<String>) -> Result<String> {
         self.check(s)?;
-        self.capture(s.raw(), reason, name, false, || s.record_files(s.raw()))
+        let lock = self.lock_within(WAIT)?;
+        self.capture_locked(lock, s.raw(), reason, name, false, || {
+            s.record_files(s.raw())
+        })
     }
 
     /// 閉じる直前の形を残す。別の窓の変更が `check_record` に通れば、控えもその形に合わせる。
     /// 接続先が違う場合や、記録か控えを書けない場合は Err。
     pub fn close(&self, s: &Store) -> Result<()> {
         self.check(s)?;
-        let lock = self.lock_within(CLOSE_WAIT)?;
+        let lock = self.lock_within(WAIT)?;
         let mut backup = Ok(());
         self.capture_locked(lock, s.raw(), Reason::Auto, None, false, || {
             let files = s.record_files(s.raw())?;
@@ -149,8 +152,7 @@ impl History {
     }
     fn change(&self, s: &mut Store, seen: &str, target: Target<'_>) -> Result<Restored> {
         self.check(s)?;
-        self.check_busy()?;
-        let lock = s.resume()?;
+        let lock = s.resume_with(self.lock_within(WAIT)?)?;
         let state = s.read_state()?;
         let current = s.disk_hashes()?;
         if seen != s.stamp() || current != s.stamps.hashes {
