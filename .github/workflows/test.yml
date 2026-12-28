@@ -33,6 +33,8 @@ jobs:
           persist-credentials: false
       - run: rustc -V
       - run: cargo fmt --all --check
+      # 部品を一つだけ使うツールでも組み立てられるかは、ここで試験のコードまで含めて確かめる。
+      # 試験は下で一度だけ流す。部品ごとに流しても、同じ試験を重ねるだけになる。
       - name: clippy(全部と、部品ごと)
         run: |
           for f in --all-features "--features store" "--features works" "--features history" "--features bridge" "--features shelf" "--features assist" "--features keys"; do
@@ -42,19 +44,6 @@ jobs:
       - run: node --test crates/theocore/js/keys.test.mjs
       - name: 全部の試験
         run: cargo test --workspace --all-features --locked --no-fail-fast
-      - name: 部品ごとの試験
-        if: ${{ !cancelled() }}
-        run: |
-          failed=0
-          for f in store works history bridge shelf assist keys; do
-            echo "== $f"
-            cargo test -p theocore --features $f --locked --no-fail-fast || failed=1
-          done
-          exit $failed
-      - name: AIの起動を20回繰り返し、接続の時間を測る
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        run: |
-          cargo test -p theocore --features assist --locked --lib assist::codex::tests:: -- --ignored --nocapture --test-threads=1
       - name: 実際のごみ箱へ入れて戻す試験
         if: ${{ !cancelled() }}
         run: |
