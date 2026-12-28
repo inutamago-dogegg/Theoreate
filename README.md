@@ -7,7 +7,7 @@
 ## 今の状態
 
 - **Theoreate(ハブ)**　要件と設計だけです。製品のアプリと配布版は、まだありません。つなぐツールが二つ動いてから作り始めます
-- **Theocore(共通の部品)**　作品の保存、作品の一覧、履歴、CLIとMCPからの操作、資料の棚、AIへの依頼、操作の一覧とキー設定を、[Rustの部品](crates/theocore/README.md)として開発中です。操作の一覧では、ツールごとに名前を変えても共通の名前で探せます。棚では、資料を増やさずに感想や囲みを直せます。GIFとMOVの原文も扱えます。連番の画像は一件として、順番と各枚の時間を保って写せます。履歴はTheorenoneで使っています
+- **Theocore(共通の部品)**　作品の保存、作品の一覧、履歴、CLIとMCPからの操作、資料の棚、AIへの依頼、操作の一覧とキー設定を、[Rustの部品](crates/theocore/README.md)として作っています。操作の一覧では、ツールごとに名前を変えても共通の名前で探せます。棚では、資料を増やさずに感想や囲みを直せます。GIFとMOVの原文も扱えます。連番の画像は一件として、順番と各枚の時間を保って写せます。TheopuzzleとTheorenoneには全部、Theorendererには履歴と外からの操作を除く全部が入っています
 
 順番は [シリーズの開発計画](docs/Series-Plan.md) にあります。
 
@@ -21,7 +21,7 @@
 | Theopuzzle | 謎、ひらめき | 非公開で開発中 |
 | [Theorenderer](https://github.com/inutamago-dogegg/theorenderer) | 映像と絵 | 初期の配布版あり |
 | [Theotale](https://github.com/inutamago-dogegg/theotale) | 物語と世界設定 | 設計とモック |
-| [Theoreate / Theocore](https://github.com/inutamago-dogegg/theoreate) | 全部をまとめて動かすハブと、共通の部品 | 共通の部品を開発中 |
+| [Theoreate / Theocore](https://github.com/inutamago-dogegg/theoreate) | 全部をまとめて動かすハブと、共通の部品 | 共通の部品を3つのツールに導入。ハブは設計とモックだけ |
 
 ## 使い方
 
