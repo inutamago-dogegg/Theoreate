@@ -70,8 +70,9 @@ fn inspect_input(case: &str, input: &str) {
     for (name, value) in env::vars_os() {
         if case == "private-exec" {
             // 親で用意した起動・一時領域・設定・偽引数のほか、Unixのシェルが
-            // 作り直す現在地と起動情報だけを許す。値は全て下で調べる。
-            assert!(matches!(
+            // 作り直す現在地と起動情報、macOSが起動時に足す文字コードの番号だけを許す。
+            // 値は全て下で調べる。子の表示は親に届かないので、名前だけを残す。
+            let known = matches!(
                 name.to_string_lossy().to_ascii_uppercase().as_str(),
                 "SYSTEMROOT"
                     | "WINDIR"
@@ -85,7 +86,12 @@ fn inspect_input(case: &str, input: &str) {
                     | "PWD"
                     | "SHLVL"
                     | "_"
-            ));
+                    | "__CF_USER_TEXT_ENCODING"
+            );
+            if !known {
+                fs::write(env::temp_dir().join("unexpected"), name.as_encoded_bytes()).unwrap();
+            }
+            assert!(known);
         }
         record.extend(name.as_encoded_bytes());
         record.extend(value.as_encoded_bytes());
@@ -178,7 +184,9 @@ fn fallback_excludes_personal_context() {
     for key in ["PWD", "OLDPWD", "INIT_CWD"] {
         cmd.env(key, &work);
     }
-    assert!(cmd.status().unwrap().success());
+    let passed = cmd.status().unwrap().success();
+    let unexpected = fs::read_to_string(root.0.join("unexpected")).unwrap_or_default();
+    assert!(passed, "余分な環境変数: {unexpected}");
     assert!(work.join("checked").is_file());
 }
 #[test]
