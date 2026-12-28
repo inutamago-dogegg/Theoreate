@@ -95,6 +95,17 @@
 5. keys　→ Theopuzzle
 6. Theorenone(assist、works)、Theorenderer(works、assist、history、bridge)、Theotale(製品のコードを始めるとき全部)
 
+入った所(2026-12-28)
+
+| | store | works | history | bridge | assist | shelf | keys |
+|---|---|---|---|---|---|---|---|
+| Theopuzzle | 入った | 入った | 入った | 入った | 入った | 入った | 入った |
+| Theorenone | 作品は独自の保存。置き換えの関数だけ使う | 入った | 入った | 入った | 入った | 入った | 入った |
+| Theorenderer | 作品は独自の世代の保存 | 入った | まだ | まだ | 入った | 入った | 入った |
+| Theotale | 製品のコードを始めるとき | 同じ | 同じ | 同じ | 同じ | 同じ | 同じ |
+
+未検証: 停電の時の保存、OneDriveに置いた本物の作品、二台のパソコンで同じ棚を直した時、MacとLinuxの本物のCodex、Macの本物のごみ箱。
+
 どの部品も、次を満たしてから渡す。
 
 - 部品だけの試験が、WindowsとLinuxで通る。Macは配布の前に通す。
