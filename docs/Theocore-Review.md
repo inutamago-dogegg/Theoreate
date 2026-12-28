@@ -7,11 +7,13 @@
 5製品の作業フォルダにある仕様・設計・利用・連携資料26件を対象とした。末尾に一覧を載せる。統合版と分冊には重複がある。HTMLモック、実行コード、外部リンク先は仕様の確定根拠にしていない。実機での動作保証は含まない。
 
 - TheoreateはD01〜30とTheocore D55〜60が確定。D31〜45は案、D46は保留、D47〜54は仮採用。MCPを共有する決定だけで内部通信、実装言語、初版の範囲まで確定しない。
-- Theorenoneは実装基準1.2の01〜05を旧MyDAW分冊より優先。言語L01〜16、UI U01〜12、現行APIと接続案を区別した。
-- TheorendererはImplementationの優先順に従い、旧スコープと重なる描画はDrawingの決定を優先。Guideの試作範囲は製品の上限ではない。既存会話への送信希望は接続成功の証拠ではない。
-- TheopuzzleはD01〜92。D68は暫定、D83・84は保留。TheotaleはD01〜36が確定、Design ReviewのD37〜46は検証案。
+- Theorenoneは旧MyDAWの資料より実装基準1.2を優先し、音楽言語と画面の仕様、現行API、接続案を分けて調べた。
+- Theorendererは古い開発範囲と描画仕様が重なる所で描画仕様を優先した。試作の範囲と製品の上限、既存の会話への送信案と接続実績を分けた。
+- 調査時に保留だったTheopuzzleの画面技術（Theopuzzle D83）は、その後[Tauri + Reactに決まった](Series-Plan.md)。Theotaleは要件と設計レビューの検証案を区別した。
  
 ## 境界を決める基準
+
+以下は設計上の分担。[実装済みの範囲](Theocore.md)には、ハブや共通のグラフ探索はまだ含まれない。
 
 単独起動で必要な規則をTheocoreで提供する。対象を理解しなければ正しく実行できない処理は所有ツールが実装する。複数の所有者を調整する時だけTheoreate Coreが仲介する。例えば「この変更を戻せるか」の問い合わせ方は共通、戻すためのデータは各ツール、複数ツールを戻す順序はハブが持つ。
 
@@ -33,21 +35,21 @@
 
 ### Theorenone
 
-基準1.2のR02〜R04、04、L01〜16、U03・12とAPI.md。拍・テンポ・連符、共有クリップと出現ごとの差分、言語の展開と元テキストへの対応、MIDI、音源、VST、音声処理、A/B試聴は専用。比較中の表示と試聴は同じ候補を指す。編集中の構文エラーで直前の演奏を破棄しない。共通履歴の保存や通信は音声の処理ループから外す。
+拍・テンポ・連符、共有クリップと出現ごとの差分、言語の展開と元テキストへの対応、MIDI、音源、VST、音声処理、A/B試聴は専用。比較中の表示と試聴は同じ候補を指す。編集中の構文エラーで直前の演奏を破棄しない。共通履歴の保存や通信は音声の処理ループから外す。
 
 現行inspectは比較元ソースまで返し得る。制限付き閲覧に転用する場合はツール側で返却項目を絞る。編集用scopeでは代用できない。現行のbaseとrevisionを共通の基準版へ対応付ける。単純なundoだけでは後続の手編集を残す復元を保証できない。
 
 ### Theorenderer
 
-D08〜24、D25〜33、D34〜41、UX D46、Drawing D50〜61。画像・動画の分析、画面上の比較、ラスターとベクター、2Dと3Dの座標、シェーダー、ノードの評価とキャッシュ、キーやセル、GPU資源は専用。生成規則の変更と一要素だけの補正では影響範囲が違う。どちらを直すかを専門側が提示する。比較時は時刻、カメラ、表示領域を揃える。共通側には試写条件を復元できる識別子を返す。
+画像・動画の分析、画面上の比較、ラスターとベクター、2Dと3Dの座標、シェーダー、ノードの評価とキャッシュ、キーやセル、GPU資源は専用。生成規則の変更と一要素だけの補正では影響範囲が違う。どちらを直すかを専門側が提示する。比較時は時刻、カメラ、表示領域を揃える。共通側には試写条件を復元できる識別子を返す。
 
 ### Theopuzzle
 
-D01〜16、25〜26、30〜35、42〜64、70〜92。ひらめき全般、性質同士の組合せ、事例の抽象化、プレイヤーが情報を結びつける動機、仮説・誤解、導線、研究条件と検証は専用。自由記述から始められ、グラフ化を強制しない。作者自身へのネタバレ制御を追加しない。プレイヤー視点の検討だけ取得済み情報に制限する。通常の作者作業は案件内全体。テスト結果の版間比較と創作履歴を混同しない。
+ひらめき全般、性質同士の組合せ、事例の抽象化、プレイヤーが情報を結びつける動機、仮説・誤解、導線、研究条件と検証は専用。自由記述から始められ、グラフ化を強制しない。作者自身へのネタバレ制御を追加しない。プレイヤー視点の検討だけ取得済み情報に制限する。通常の作者作業は案件内全体。テスト結果の版間比較と創作履歴を混同しない。
 
 ### Theotale
 
-D01〜09、D10〜22、D25〜36。脚本と小説、世界の法則、科学資料の位置付け、人物の信念、複数の暦、語彙、提示順、感情の積み重ねは専用。科学資料の変更は再検討のきっかけであり、架空の法則を自動で無効にしない。法則の実行エンジンは共通化対象外。文の分割追跡や経路別の検査はD37〜46の検討案として扱う。
+脚本と小説、世界の法則、科学資料の位置付け、人物の信念、複数の暦、語彙、提示順、感情の積み重ねは専用。科学資料の変更は再検討のきっかけであり、架空の法則を自動で無効にしない。法則の実行エンジンは共通化対象外。文の分割追跡や経路別の検査は設計レビューの検討案として扱う。
 
 ### Theoreate
 
@@ -96,35 +98,33 @@ D70の置き換えにより、下の確認は一斉ではなく、共通部分�
 4. ハブを閉じて単独編集し、再接続時に旧版を検出する。既に適用済みの処理は再送しない。選択復元に非対応なら後続編集を消す一括Undoを実行しない。
 5. Puzzleの導線ループとTaleの時間ループは保存可能。ハブの同一実行内で互いの完了を待つ循環は開始前に拒否する。
 
-## 資料一覧と再確認用索引
+## 調査対象
 
-列は各テーマに関する語が最初に現れる本文候補の行番号。機械抽出のため言及の有無や採用を保証しない。KitはTheorenone-Implementation-Kit、API・CHATGPT・直下README・skillsもTheorenoneに属する。
+API、CHATGPT、直下のREADME、Kit、skillsはTheorenoneの資料。KitはTheorenone-Implementation-Kitを指す。
 
-| 資料 | 対象 | 履歴 | 比較 | 資料 | 保存 | 接続 |
-|---|---:|---:|---:|---:|---:|---:|
-| Theopuzzle-Requirements.md | 3 | 27 | 25 | 13 | 33 | 41 |
-| Theocore.md | 7 | 7 | 7 | 27 | 7 | 18 |
-| Theoreate-Architecture.md | 26 | 13 | 19 | — | 28 | 19 |
-| Theoreate-Core.md | 9 | 21 | 61 | — | 11 | 31 |
-| Theoreate-Requirements.md | 12 | 59 | — | 48 | 37 | 75 |
-| Theorenderer-AI-and-Project-Format.md | 9 | 7 | 13 | 11 | 26 | 13 |
-| Theorenderer-Architecture.md | 50 | 63 | 7 | 42 | 7 | 27 |
-| Theorenderer-Drawing.md | 3 | 45 | 68 | 24 | 7 | — |
-| Theorenderer-Guide.md | 6 | 15 | — | — | 3 | — |
-| Theorenderer-Implementation.md | 19 | 18 | 20 | 9 | 16 | 9 |
-| Theorenderer-Procedural-Nodes.md | 13 | 15 | 54 | 3 | 15 | 15 |
-| Theorenderer-Production-Scope.md | 39 | 69 | 29 | 5 | 17 | — |
-| Theorenderer-References-and-Preferences.md | 23 | 38 | 12 | 7 | 7 | — |
-| Theorenderer-UX.md | 7 | 76 | 11 | 3 | 12 | 96 |
-| Theorenderer-Visual-Systems.md | 5 | 36 | 5 | 5 | 28 | 151 |
-| API.md | — | 32 | 12 | — | 3 | 7 |
-| CHATGPT.md | 12 | 12 | 7 | — | — | 12 |
-| README.md | 21 | 25 | 25 | 33 | 17 | 46 |
-| Theotale-Design-Review.md | 19 | — | 21 | 8 | 24 | — |
-| Theotale-Requirements.md | 37 | — | 25 | 22 | — | — |
-| Kit/Language-Spec.md | 31 | 3 | 210 | 462 | 9 | 399 |
-| Kit/MyDAW-Spec.md | 33 | 3 | 114 | 9 | 9 | 58 |
-| Kit/README.md | 14 | 48 | 12 | 18 | 44 | 9 |
-| Kit/Theorenone-Implementation-Spec.md | 43 | 59 | 21 | 27 | 55 | 18 |
-| Kit/UI-Spec.md | 31 | 3 | 15 | 7 | 7 | 140 |
-| skills/SKILL.md | — | — | — | 39 | 39 | 12 |
+- Theopuzzleの要件書
+- Theocore.md
+- Theoreate-Architecture.md
+- Theoreate-Core.md
+- Theoreate-Requirements.md
+- Theorenderer-AI-and-Project-Format.md
+- Theorenderer-Architecture.md
+- Theorenderer-Drawing.md
+- Theorenderer-Guide.md
+- Theorenderer-Implementation.md
+- Theorenderer-Procedural-Nodes.md
+- Theorenderer-Production-Scope.md
+- Theorenderer-References-and-Preferences.md
+- Theorenderer-UX.md
+- Theorenderer-Visual-Systems.md
+- API.md
+- CHATGPT.md
+- README.md
+- Theotale-Design-Review.md
+- Theotale-Requirements.md
+- Kit/Language-Spec.md
+- Kit/MyDAW-Spec.md
+- Kit/README.md
+- Kit/Theorenone-Implementation-Spec.md
+- Kit/UI-Spec.md
+- skills/SKILL.md

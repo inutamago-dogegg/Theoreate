@@ -4,6 +4,8 @@
 
 ## 順番
 
+表は開発の順番と条件を示す。Theocoreの[導入状況と残りの確認](Theocore-Build.md)は別に記録する。
+
 | 段階 | 並行して進めるもの | 次へ進む条件 |
 |---|---|---|
 | 1 | TheopuzzleとTheorenderer(P0)の最初の実装。Theotaleは次のモック。Theorenoneは最新版の全試験と維持 | TheopuzzleとTheorendererのそれぞれで、作る、保存する、開き直すが通る |
