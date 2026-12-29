@@ -37,7 +37,7 @@ jobs:
       # 試験は下で一度だけ流す。部品ごとに流しても、同じ試験を重ねるだけになる。
       - name: clippy(全部と、部品ごと)
         run: |
-          for f in --all-features "--features store" "--features works" "--features history" "--features bridge" "--features shelf" "--features assist" "--features keys"; do
+          for f in --all-features "--features store" "--features works" "--features history" "--features bridge" "--features shelf" "--features references" "--features references,assist" "--features assist" "--features keys"; do
             echo "== $f"
             cargo clippy -p theocore $f --all-targets --locked -- -D warnings
           done
