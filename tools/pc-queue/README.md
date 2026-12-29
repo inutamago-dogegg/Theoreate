@@ -21,6 +21,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <置いた場所>\queue.ps1 
 - 枠1は Theopuzzle と Theocore を来た順に。どちらも待っていなければ、ほかも使える。枠2は Theorenone、Theorenderer、Theotale の順。どれも待っていなければ、Theopuzzle と Theocore も使える。同じツールの中は来た順。窓は Theopuzzle と Theocore を来た順に、その後にほかを上の順で並べる。
 - 終わったら、残った子プロセスも終わらせてから枠を空ける。
 
+## 容量の決まり
+
+SSDを食いつぶさないよう、`space.ps1` がビルドの前後に見る。数は `space.ps1` の頭にある。
+
+- 組み立ての控え(cargo の `target` の中)は、ツールごとに二つまで、合わせて20GBまで。超えたら、増分の控え、試験の実行ファイル、古い控えの順に自動で消す。動いている仕事の控えには触らない。
+- 控えの無いフォルダでビルドを始めると、同じツールの空いている控えを移してくる。名前を変えるだけなので書き込みは増えず、外部の部品は作り直さない。`debug` と `release` の直下の exe は元の場所に残る。
+- 控えを移せるのは、使うフォルダが分かる時だけ。その作業フォルダの中で呼ぶか、命令に `C:/…/theo-work/フォルダ/…` の形で書く。
+- `theo-work` 全体が80GBを超えるか、Cの空きが30GBを切ると、ビルドを始めない(終了コード 243)。全体は3時間ごとに数え直す。
+- 作業フォルダは、ツールごとに10個まで。使い終わったら `git worktree remove` で消す。日付や番号の付いた版の控えは作らない。前の版はGitHubから取る。
+- 窓の要らない試験と配布物の組み立ては、GitHub Actions で済ませる。
+- 今の量は `space.ps1`、上限まで減らすのは `space.ps1 -Trim`。
+
 ## 終了コード
 
 元の終了コードをそのまま返す。ほかは次のとおり。元の標準出力には何も混ぜず、待っている知らせは標準エラーに出す。
@@ -30,6 +42,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <置いた場所>\queue.ps1 
 | 240 | 上限の時間を過ぎた。始めた処理を子孫ごと終わらせた |
 | 241 | 呼び出した側が先に終わった |
 | 242 | 指定が正しくない、または実行できなかった |
+| 243 | 容量の決まりを超えているので始めなかった。理由は標準エラーに出る |
 
 ## しくみ
 
@@ -39,4 +52,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <置いた場所>\queue.ps1 
 
 `state` に書くため、Codex のサンドボックスの中からは使えない。Codex の回ではコードだけを書き、ビルドは回の後で流す。
 
-正本は theoreate の `tools/pc-queue/`。`test.ps1` は、自分専用の一時フォルダに写して試すので、本番の順番には影響しない。
+正本は theoreate の `tools/pc-queue/`。置く時は `queue.ps1` と `space.ps1` を `tools` という名前のフォルダに並べる(一つ上を `theo-work` とみなす)。`space-test.ps1` は容量の決まりだけを確かめる。`test.ps1` は、自分専用の一時フォルダに写して試すので、本番の順番には影響しない。
