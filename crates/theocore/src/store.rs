@@ -60,6 +60,7 @@ pub struct Store {
     queued: bool,
     notify: bool,
     displaced: Option<Files>,
+    set_aside: Option<PathBuf>,
     #[cfg(any(test, feature = "fault"))]
     step: Option<Box<dyn FnMut(usize) -> io::Result<()> + Send>>,
     warnings: std::collections::VecDeque<Error>,
@@ -84,6 +85,7 @@ impl Store {
             queued: false,
             notify: false,
             displaced: None,
+            set_aside: None,
             #[cfg(any(test, feature = "fault"))]
             step: None,
             warnings: Default::default(),

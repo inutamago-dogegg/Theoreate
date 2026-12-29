@@ -126,10 +126,10 @@ impl Store {
         }
         unreachable!()
     }
-    pub(super) fn lock(&self) -> Result<File> {
+    pub(super) fn lock(&mut self) -> Result<File> {
         self.recover_locked(self.acquire()?)
     }
-    pub(super) fn recover_locked(&self, file: File) -> Result<File> {
+    pub(super) fn recover_locked(&mut self, file: File) -> Result<File> {
         let log = self.internal("commit.json");
         let path = self.root.join(&log);
         let patch = if local(&path)?.is_some() {
@@ -164,12 +164,114 @@ impl Store {
         if local(&tmp)?.is_some() {
             remove(&tmp)?;
         }
-        if let Some(p) = patch {
+        if let Some(mut p) = patch {
             #[cfg(unix)]
             sync_parents(&self.root, &p, &path)?;
+            self.yield_to_outside(&mut p)?;
             Self::replay(&self.root, &p, &tmp, &path, || Ok(()))?;
         }
         Ok(file)
+    }
+    /// 止まっている間に外で変わったファイルは、確定の記録で上書きしない。
+    /// 書いていた本文は damaged-<番号> に退避し、置き直す対象から外す。
+    fn yield_to_outside(&mut self, patch: &mut Patch) -> Result<()> {
+        // 控えは同じ記録の中にあり、確定する前の本文を持つ。
+        let before: Option<Files> = patch
+            .get(&self.previous_name())
+            .and_then(|v| serde_json::from_str(v.as_ref()?).ok());
+        let mut aside = Files::new();
+        let mut outside = Vec::new();
+        for (k, new) in patch.iter() {
+            if self.name(k).is_err() || (self.layout.ephemeral)(k) {
+                continue;
+            }
+            let path = self.path(k)?;
+            let disk = match fs::read(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                r => r.at(&path)?,
+            };
+            let same = |v: Option<&String>| v.is_some_and(|v| v.as_bytes() == disk);
+            if same(new.as_ref())
+                || same(before.as_ref().and_then(|f| f.get(k)))
+                || self.set_aside_before(k, &disk)?
+            {
+                continue;
+            }
+            outside.push(k.clone());
+            if let Some(v) = new
+                && !self.set_aside_before(k, v.as_bytes())?
+            {
+                aside.insert(k.clone(), v.clone());
+            }
+        }
+        if !aside.is_empty() {
+            let archive = self.new_archive()?;
+            for (k, v) in &aside {
+                let path = archive.join(k);
+                ensure_dir(path.parent().unwrap())?;
+                stage(&path, v)?;
+                #[cfg(unix)]
+                sync::directory(path.parent().unwrap()).at(&path)?;
+            }
+            self.set_aside = Some(archive);
+        }
+        for k in outside {
+            patch.remove(&k);
+        }
+        Ok(())
+    }
+    fn archive(&self, index: u64) -> PathBuf {
+        self.root.join(self.internal(&format!("damaged-{index}")))
+    }
+    /// 同じ本文が退避先のどれかにあるか。
+    fn set_aside_before(&self, k: &str, data: &[u8]) -> Result<bool> {
+        for index in 1u64.. {
+            let dir = self.archive(index);
+            if local(&dir)?.is_none() {
+                break;
+            }
+            let path = path(&dir, k)?;
+            match fs::read(&path) {
+                Ok(v) if v == data => return Ok(true),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).at(&path),
+                _ => (),
+            }
+        }
+        Ok(false)
+    }
+    fn new_archive(&self) -> Result<PathBuf> {
+        for index in 1u64.. {
+            let dir = self.archive(index);
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    sync::directory(dir.parent().unwrap()).at(&dir)?;
+                    return Ok(dir);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e).at(&dir),
+            }
+        }
+        unreachable!()
+    }
+    /// 保存の途中で止まっている間に外で変わり、書いていた本文を退避した先。一度だけ返す。
+    pub fn take_set_aside(&mut self) -> Option<PathBuf> {
+        self.set_aside.take()
+    }
+    /// 作品を一つの時点のまま新しいフォルダへ写す。途中の保存があれば、そろえてから写す。
+    /// 写す間はほかの窓の保存を待たせる。除外判定には元ファイルのパスを渡す。
+    #[cfg(feature = "works")]
+    pub fn duplicate(
+        root: &Path,
+        layout: Layout,
+        to: &Path,
+        skip: impl Fn(&Path) -> bool,
+    ) -> Result<()> {
+        let mut s = Self::empty(root, layout)?;
+        // 人が押した操作なので、ほかの窓の保存を1秒ほど待つ。
+        let _lock = s.recover_locked(s.acquire_with_retries(100)?)?;
+        let lock = root.join(s.internal("lock"));
+        crate::works::duplicate(root, to, |p| p == lock || skip(p)).at(root)
     }
     pub(super) fn transaction(&mut self, p: &Patch, committed: &mut bool) -> Result<()> {
         let tmp = self.root.join(self.internal("staging"));
@@ -247,7 +349,7 @@ impl Store {
     }
     /// 開けない作品でも直前の原文を読み出す。
     pub fn previous(root: &Path, layout: Layout) -> Result<Files> {
-        let s = Self::empty(root, layout)?;
+        let mut s = Self::empty(root, layout)?;
         let _lock = s.lock()?;
         s.backup()?.ok_or_else(|| Error::Corrupt(s.previous_name()))
     }
@@ -285,19 +387,7 @@ impl Store {
         for k in patch.keys() {
             s.path(k)?;
         }
-        let mut index = 1u64;
-        let archive = loop {
-            let dir = root.join(s.internal(&format!("damaged-{index}")));
-            match fs::create_dir(&dir) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    sync::directory(dir.parent().unwrap()).at(&dir)?;
-                    break dir;
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => index += 1,
-                Err(e) => return Err(e).at(&dir),
-            }
-        };
+        let archive = s.new_archive()?;
         for d in layout.dirs {
             copy_tree(&root.join(d), &archive.join(d))?;
         }
