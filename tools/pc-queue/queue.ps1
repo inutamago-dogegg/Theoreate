@@ -1,8 +1,10 @@
 ﻿# このPCのビルドと窓の試験を通す、ただ一つの入口。使い方は README.md。
 $ErrorActionPreference = 'Stop'
-$TIMEOUT = 240; $ORPHAN = 241; $REFUSED = 242
+$TIMEOUT = 240; $ORPHAN = 241; $REFUSED = 242; $FULL = 243
 $utf8 = New-Object Text.UTF8Encoding $false
 $dir = Join-Path $PSScriptRoot 'state'
+$space = Split-Path $PSScriptRoot # theo-work。控えの数と大きさは space.ps1 が見る
+. (Join-Path $PSScriptRoot 'space.ps1')
 
 # 画面でなければ UTF-8 で書く。コマンドの標準出力には何も混ぜない。
 function Write-Line([string]$text, [switch]$out) {
@@ -23,6 +25,16 @@ function Use-Gate([scriptblock]$work) {
     }
     try { & $work } finally { $gate.Dispose() }
 }
+# 控えを移す、減らすのは一度に一つの仕事だけ。順番の入口はふさがない。
+function Use-Space([scriptblock]$work) {
+    while ($true) {
+        try { $lock = [IO.File]::Open((Join-Path $dir 'space'), 'OpenOrCreate', 'ReadWrite', 'None'); break }
+        catch [IO.IOException] { Start-Sleep -Milliseconds 200 }
+    }
+    try { & $work } finally { $lock.Dispose() }
+}
+# 自分のほかに動いている仕事。
+function Get-Running { @(Use-Gate { Read-Tickets } | Where-Object { $_.slot -and $_.id -ne $me.id }) }
 # 札は持ち主のプロセスが開いている間だけ存在する。消せた札は、停電などで残った物。
 function Read-Tickets {
     foreach ($f in [IO.Directory]::GetFiles($dir, '*.json')) {
@@ -249,7 +261,7 @@ if (-not $p) { Write-Line '[queue] 呼び出した側がすでに終わってい
 
 $me = [pscustomobject]@{
     id = '{0:D20}-{1}' -f [DateTime]::UtcNow.Ticks, $PID; tool = $Tool; kind = $Kind; minutes = $Minutes
-    created = [DateTime]::UtcNow.Ticks; started = 0; slot = ''; folder = (Get-Location).ProviderPath; command = $line
+    created = [DateTime]::UtcNow.Ticks; started = 0; slot = ''; folder = (Get-Location).ProviderPath; command = $line; target = [string]$env:CARGO_TARGET_DIR
 }
 function Write-Ticket {
     $b = $utf8.GetBytes(($me | ConvertTo-Json -Compress))
@@ -295,6 +307,18 @@ try {
         }
         Start-Sleep -Milliseconds 1000
     }
+    if ($Kind -eq 'build') {
+        $here = Get-WorkFolder $space $me
+        if (-not $STOP_FOLDERS) { $many = Get-FolderNotice $space $Tool; if ($many) { Write-Line "[queue] $many" } }
+        $problem = Use-Space {
+            if ($here) { Move-Copy $space $here (Get-Running) | ForEach-Object { Write-Line "[queue] $_" } }
+            Limit-Copies $space $here (Get-Running) | ForEach-Object { Write-Line "[queue] $_" }
+            Get-SpaceProblem $space $Tool
+        }
+        if ($problem) { Write-Line "[queue] ビルドを始めません。$problem"; $code = $FULL; return }
+    }
+    # 窓の仕事も、控えを減らしている途中なら終わるまで待つ。この後に減らす仕事からは、この札が見える。
+    else { Use-Space { } }
     $env:PCQUEUE_INSIDE = $me.id
     # link.exe が使う mspdbsrv を回ごとに分ける。共有すると、片方の終わりがもう片方を壊す。
     $env:_MSPDBSRV_ENDPOINT_ = $me.id
@@ -315,6 +339,11 @@ finally {
     if ($job) {
         if (-not $job.Finish()) { Write-Line '[queue] 終わらない子プロセスが残っています' }
         $job.Dispose()
+        # 太ったまま次まで置かない。失敗しても仕事の結果は変えない。
+        if ($Kind -eq 'build') {
+            try { Use-Space { Limit-Copies $space $here (Get-Running) | ForEach-Object { Write-Line "[queue] $_" } } }
+            catch { Write-Line "[queue] 控えを減らせません: $($_.Exception.Message)" }
+        }
     }
     if ($ticket) { $ticket.Dispose(); Write-Record }
     [Environment]::Exit($code)

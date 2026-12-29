@@ -33,10 +33,11 @@ foreach ($c in @(
 }
 if ($Plan) { Write-Host $(if ($bad) { "失敗 $bad 件" } else { '全部合格' }); exit $bad }
 
-$root = Join-Path ([IO.Path]::GetTempPath()) "順番 試験 $PID"
+$top = Join-Path ([IO.Path]::GetTempPath()) "順番 試験 $PID"
+$root = Join-Path $top 'tools' # queue.ps1 は、一つ上のフォルダを theo-work とみなす
 $work = Join-Path $root '作業 フォルダ'
 [void](New-Item -ItemType Directory $work)
-Copy-Item (Join-Path $PSScriptRoot 'queue.ps1') $root
+Copy-Item (Join-Path $PSScriptRoot 'queue.ps1'), (Join-Path $PSScriptRoot 'space.ps1') $root
 $queue = Join-Path $root 'queue.ps1'
 $log = Join-Path $root 'log'
 $utf8 = New-Object Text.UTF8Encoding $false
@@ -168,7 +169,7 @@ try {
 finally {
     foreach ($p in $started) { if (-not $p.HasExited) { $p.Kill() } }
     Start-Sleep 2
-    Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $top -ErrorAction SilentlyContinue
 }
 Write-Host $(if ($bad) { "失敗 $bad 件" } else { '全部合格' })
 exit $bad
