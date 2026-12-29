@@ -1,10 +1,12 @@
 # Theoreate / Theocore
 
-一つの指示で複数のセオツールをまとめて動かすハブがTheoreate。全ツールが使う共通の仕様とライブラリがTheocore。どちらもこのリポジトリで扱う。Theocoreのコードは [crates/theocore](crates/theocore/README.md) にあり、計画は [Theocore-Build.md](docs/Theocore-Build.md)。Theoreate(ハブ)は設計とモックだけ。
+一つの指示で複数のセオツールをまとめて動かすハブがTheoreate。全ツールが使う共通の仕様とライブラリがTheocore。どちらもこのリポジトリで扱う。Theocoreのコードは [crates/theocore](crates/theocore/README.md) にあり、導入状況と残りの確認は [Theocore-Build.md](docs/Theocore-Build.md)。Theoreate(ハブ)は設計とモックだけ。
 
 このリポジトリは公開されている。パソコンの場所、メールアドレスなどの個人の情報、他人の作品の記録や分析を入れない([公開リポジトリの決まり](.claude/skills/theo-workflow/SKILL.md))。変更のたびに、同じプルリクエストでREADMEと文書も今の状態に合わせる。
 
 ## 読む順番
+
+Theocoreは [七つの部品と分担](docs/Theocore.md) から読み、[使い方と形式](crates/theocore/README.md)、[導入状況](docs/Theocore-Build.md) を確認する。以下は判断の記録。
 
 開発の順番は [Series-Plan.md](docs/Series-Plan.md)。TheopuzzleとTheorendererが動くまで、このリポジトリの設計は増やさない。
 
@@ -20,7 +22,7 @@
 - 作れる物や作る体験が変わる判断は、どぐえぐさんが決める。未決のものは文書に「提案」として書きため、まとめて聞く。ボタンの場所、手順、文言などの細部は担当が決める。
 - 決定は該当する文書に反映し、D番号を維持する。確定と提案を区別する。
 - 要件、設計、調査の文書は `docs/`、操作モックは `mocks/` に置く。
-- 文書と画面の文言は日本語で書く。製品はWindows専用。
+- 文書と画面の文言は日本語で書く。ハブのTheoreateはWindows専用(D06)。TheocoreはWindows、Mac、Linuxで動かす。
 
 ## 守ること
 
