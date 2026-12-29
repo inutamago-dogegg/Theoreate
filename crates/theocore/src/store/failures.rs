@@ -279,3 +279,112 @@ fn bytes() {
         "{\n  \"project.json\": \"前\\n\"\n}\n"
     );
 }
+
+/// 確定した直後に落ち、開き直す前に同期が書き換えた形。後から来た本文を残し、書いていた本文は退避する。
+#[test]
+fn changes_made_while_stopped_are_not_overwritten() {
+    // 3は確定した直後、9は途中まで置き換えた後。
+    for n in [3, 9] {
+        let p = Folder::new();
+        Store::create(&p, L, data(false)).unwrap();
+        kill(&p, "save", n);
+        fs::write(p.join("cards/1"), "外").unwrap();
+        // 消すはずだったカードも、外で書き足されていれば消さない。
+        fs::write(p.join("cards/2"), "外2").unwrap();
+        for first in [true, false] {
+            let mut s = open(&p).unwrap();
+            let mut expected = data(true);
+            expected.insert("cards/1".into(), "外".into());
+            assert_eq!(s.raw(), &expected, "{n}");
+            assert_eq!(fs::read(p.join("cards/2")).unwrap(), "外2".as_bytes());
+            let kept = p.join(L.workspace).join("damaged-1");
+            assert_eq!(s.take_set_aside(), first.then(|| kept.clone()));
+            assert_eq!(fs::read(kept.join("cards/1")).unwrap(), "後".as_bytes());
+            assert!(!kept.join("project.json").exists());
+            assert!(!kept.with_file_name("damaged-2").exists());
+        }
+    }
+}
+/// 開いたままの窓が確定をやり直す時も同じ。手元との食い違いは、いつもの保存と同じに知らせる。
+#[test]
+fn retry_does_not_overwrite_changes() {
+    let p = Folder::new();
+    let mut s = Store::create(&p, L, data(false)).unwrap();
+    watch(&mut s, 3);
+    s.save(data(true)).unwrap_err();
+    inject(0);
+    fs::write(p.join("cards/1"), "外").unwrap();
+    let mut next = data(true);
+    next.insert("cards/1".into(), "その次".into());
+    assert!(matches!(s.save(next), Err(Error::Changed(k)) if k == "cards/1"));
+    assert_eq!(fs::read(p.join("cards/1")).unwrap(), "外".as_bytes());
+}
+/// 控えへ戻す途中で落ちた時は、退避済みの壊れた側を置き換えて続ける。
+#[test]
+fn interrupted_restore_continues() {
+    for outside in [false, true] {
+        let p = Folder::new();
+        let mut s = Store::create(&p, L, data(false)).unwrap();
+        s.save(data(true)).unwrap();
+        drop(s);
+        fs::write(p.join("cards/1"), "壊れた").unwrap();
+        let root = p.to_path_buf();
+        let mut first = true;
+        // 確定の記録を置いたところで止めた形を、実際の復元が書く記録から作る。
+        let mut log = Patch::new();
+        Store::restore(&p, L, |files, _| {
+            if std::mem::take(&mut first) {
+                log = files
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Some(v.clone())))
+                    .collect();
+            }
+            Ok(vec!["cards/3".into()])
+        })
+        .unwrap();
+        log.insert("cards/3".into(), None);
+        for (k, v) in data(true) {
+            fs::write(root.join(k), v).unwrap();
+        }
+        fs::write(p.join("cards/1"), if outside { "外" } else { "壊れた" }).unwrap();
+        fs::remove_file(p.join("cards/2")).unwrap();
+        fs::write(p.join(L.workspace).join("commit.json"), json(&log)).unwrap();
+        let mut expected = data(false);
+        if outside {
+            expected.insert("cards/1".into(), "外".into());
+        }
+        assert_eq!(open(&p).unwrap().raw(), &expected);
+        assert!(!p.join("cards/3").exists());
+    }
+}
+/// 写している間は、ほかの窓の保存を待たせる。違う時点のカードを混ぜない。
+#[cfg(feature = "works")]
+#[test]
+fn duplicate_is_one_moment() {
+    let p = Folder::new();
+    let work = p.join("作品");
+    let mut s = Store::create(&work, L, data(false)).unwrap();
+    // 前の保存が途中なら、そろえてから写す。
+    watch(&mut s, 3);
+    s.save(data(true)).unwrap_err();
+    inject(0);
+    let mut other = None;
+    let mut seen = 0;
+    let copy = p.join("写し");
+    let s = std::cell::RefCell::new(s);
+    let tried = std::cell::RefCell::new(&mut other);
+    let count = std::cell::RefCell::new(&mut seen);
+    Store::duplicate(&work, L, &copy, |_| {
+        **count.borrow_mut() += 1;
+        if **count.borrow() == 3 {
+            **tried.borrow_mut() = Some(s.borrow_mut().save(data(false)));
+        }
+        false
+    })
+    .unwrap();
+    assert!(matches!(other, Some(Err(Error::Busy(..)))));
+    assert_eq!(open(&copy).unwrap().raw(), &data(true));
+    s.into_inner().save(data(false)).unwrap();
+    assert_eq!(open(&work).unwrap().raw(), &data(false));
+    assert_eq!(open(&copy).unwrap().raw(), &data(true));
+}
