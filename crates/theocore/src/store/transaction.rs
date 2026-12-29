@@ -25,13 +25,20 @@ pub(super) fn unique<'a>(keys: impl Iterator<Item = &'a String>) -> Result<()> {
     }
     Ok(())
 }
-fn remove(p: &Path) -> Result<()> {
+pub(super) fn remove(p: &Path) -> Result<()> {
     match patient::remove(p) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r.at(p),
     }
 }
-fn stage(tmp: &Path, data: &str) -> Result<()> {
+#[cfg(test)]
+thread_local! {
+    /// 作品のフォルダへ書いた量。
+    pub(super) static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+pub(super) fn stage(tmp: &Path, data: &str) -> Result<()> {
+    #[cfg(test)]
+    WRITTEN.set(WRITTEN.get() + data.len());
     let mut file = File::create_new(tmp).at(tmp)?;
     file.write_all(data.as_bytes()).at(tmp)?;
     file.sync_all().at(tmp)
@@ -50,7 +57,13 @@ impl Layout {
             && parts.next().is_none_or(|n| {
                 matches!(
                     n.to_ascii_lowercase().as_str(),
-                    "lock" | "commit.json" | "previous.json" | "state.json" | "staging" | "history"
+                    "lock"
+                        | "commit.json"
+                        | "previous.json"
+                        | "previous.log"
+                        | "state.json"
+                        | "staging"
+                        | "history"
                 ) || n.to_ascii_lowercase().starts_with("damaged-")
             })
     }
@@ -175,10 +188,11 @@ impl Store {
     /// 止まっている間に外で変わったファイルは、確定の記録で上書きしない。
     /// 書いていた本文は damaged-<番号> に退避し、置き直す対象から外す。
     fn yield_to_outside(&mut self, patch: &mut Patch) -> Result<()> {
-        // 控えは同じ記録の中にあり、確定する前の本文を持つ。
-        let before: Option<Files> = patch
-            .get(&self.previous_name())
-            .and_then(|v| serde_json::from_str(v.as_ref()?).ok());
+        // 前の版の記録は、確定する前の本文を中に持つ。今の版は控えの並びに持つ。
+        let before = match patch.get(&self.previous_name()) {
+            Some(Some(v)) => serde_json::from_str(v).into_iter().collect(),
+            _ => self.known(),
+        };
         let mut aside = Files::new();
         let mut outside = Vec::new();
         for (k, new) in patch.iter() {
@@ -192,7 +206,7 @@ impl Store {
             };
             let same = |v: Option<&String>| v.is_some_and(|v| v.as_bytes() == disk);
             if same(new.as_ref())
-                || same(before.as_ref().and_then(|f| f.get(k)))
+                || before.iter().any(|f: &Files| same(f.get(k)))
                 || self.set_aside_before(k, &disk)?
             {
                 continue;
@@ -326,7 +340,7 @@ impl Store {
         step()
     }
     pub(super) fn backup(&self) -> Result<Option<Files>> {
-        Ok(self.backup_parts()?.map(|(files, _)| files))
+        Ok(self.kept_previous()?.map(|(files, _)| files))
     }
     #[cfg(feature = "history")]
     pub(super) fn replace_backup(&self, files: &Files) -> Result<()> {
@@ -335,17 +349,12 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             r => Some(r.at(&path)?),
         };
-        replace_file(&path, old.as_deref(), json(files).as_bytes())
-    }
-    fn backup_parts(&self) -> Result<Option<(Files, Option<String>)>> {
-        let n = self.previous_name();
-        let Some(data) = optional(&self.path(&n)?)? else {
-            return Ok(None);
-        };
-        let mut files: Files = serde_json::from_str(&data).map_err(|_| Error::Corrupt(n))?;
-        let state = files.remove(&self.internal("state.json"));
-        self.validate(&files)?;
-        Ok(Some((files, state)))
+        let new = json(files);
+        if old.as_deref() != Some(new.as_bytes()) {
+            replace_file(&path, old.as_deref(), new.as_bytes())?;
+        }
+        // 前の並びを、同じ中身に戻った写しへ重ねない。
+        self.drop_journal()
     }
     /// 開けない作品でも直前の原文を読み出す。
     pub fn previous(root: &Path, layout: Layout) -> Result<Files> {
@@ -364,8 +373,9 @@ impl Store {
         let mut s = Self::empty(root, layout)?;
         // 人が押した操作なので、ほかの窓の保存を1秒ほど待つ。
         let _lock = s.recover_locked(s.acquire_with_retries(100)?)?;
+        s.settle_previous()?;
         let (mut prev, state) = s
-            .backup_parts()?
+            .kept_previous()?
             .ok_or_else(|| Error::Corrupt(s.previous_name()))?;
         let head = s.path(layout.head)?;
         let bytes = match fs::read(&head) {
