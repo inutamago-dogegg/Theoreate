@@ -47,3 +47,5 @@
 ## ライセンス
 
 ソースコード、文書、画像は、**読むために公開しています。オープンソースではありません**。複製、改変、再配布には作者の許可が要ります。全文は [LICENSE](LICENSE) にあります。
+
+語を英語に直す表 `crates/theocore/src/references/words.tsv` だけは、JMdict(EDRDG)から作ったもので、CC BY-SA 4.0です。[出典と許諾](crates/theocore/src/references/words.LICENSE.md)。
