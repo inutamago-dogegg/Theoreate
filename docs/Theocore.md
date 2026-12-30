@@ -49,6 +49,7 @@ Theocoreは、Theoシリーズの道具が共通で使うRustの部品。画面�
 | D71〜D75 | [Theocore-Readiness.md](Theocore-Readiness.md) | 保存前の版、複数の窓、権限の変更、案件の資料、書き出し |
 | D76〜D82 | [Theocore-UX.md](Theocore-UX.md) | 選択、比較、通知などの共通の操作 |
 | D83〜D89 | [Theocore-Build.md](Theocore-Build.md) | 部品の形と配り方、棚、個人の情報、キー |
+| D90〜D95 | [theocore-8-references.md](tasks/theocore-8-references.md) | ネットの参考資料を探して残す共通部品 |
 
 | ID | 論点 | A | B | C | 採用案と理由 |
 |---|---|---|---|---|---|
