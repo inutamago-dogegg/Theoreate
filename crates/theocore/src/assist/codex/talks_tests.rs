@@ -167,10 +167,33 @@ fn talk_that_cannot_be_deleted_waits_and_does_not_disturb() {
     // 使う人が先に消していれば、控えだけを片付ける。
     fs::remove_file(f.root.0.join("locked")).unwrap();
     f.mark("missing");
-    f.rest(&id);
-    f.talk(Conversation::Once);
-    f.talk(Conversation::Once);
+    assert_eq!(f.calls("server"), 1);
+    f.c.shutdown();
+    f.c.prepare(false, &|| false).unwrap();
     f.c.shutdown();
     assert!(!f.note(&id).exists());
-    assert_eq!(f.calls("server"), 1);
+}
+
+/// 同じ名前の二つの接続の一方が断られても、会話を開いた接続か、次の接続がすぐ消す。
+#[test]
+fn refused_deletion_is_left_to_the_next_connection() {
+    let mut f = fixture();
+    f.c = f.c.clone().latest_only();
+    let other = Codex {
+        case: "record",
+        ..Codex::new((*f.c.settings).clone())
+    };
+    let old = f.talk(Conversation::New).unwrap();
+    f.mark("locked");
+    let last = f.talk(Conversation::New).unwrap();
+    other.prepare(false, &|| false).unwrap();
+    other.shutdown();
+    f.c.shutdown();
+    assert_eq!(f.calls("thread_delete"), 2);
+    assert!(f.note(&old).exists() && !f.deleted(&old));
+    fs::remove_file(f.root.0.join("locked")).unwrap();
+    f.c.prepare(false, &|| false).unwrap();
+    wait_for(|| f.deleted(&old) && f.deleted(&last));
+    f.c.shutdown();
+    assert!(!f.note(&old).exists() && !f.note(&last).exists());
 }
