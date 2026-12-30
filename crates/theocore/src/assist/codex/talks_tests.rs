@@ -197,3 +197,20 @@ fn refused_deletion_is_left_to_the_next_connection() {
     f.c.shutdown();
     assert!(!f.note(&old).exists() && !f.note(&last).exists());
 }
+
+/// 返事を待つ間に消し終えるので、返事のすぐ後に閉じても残らない。
+#[test]
+fn deletion_runs_while_waiting_for_the_reply() {
+    let mut f = Fixture::new(&["numbered"]);
+    f.c = f.c.clone().latest_only();
+    let old = f.talk(Conversation::New).unwrap();
+    f.mark("thinking");
+    let mut r = request("hello");
+    r.conversation = Conversation::New;
+    let mut turn = start(Arc::new(f.c.clone()), r);
+    wait_for(|| f.deleted(&old));
+    f.mark("release");
+    assert_eq!(collect(&mut turn).last(), Some(&Event::Finished));
+    assert!(!f.note(&old).exists());
+    assert_eq!(f.calls("thread_delete"), 1);
+}
